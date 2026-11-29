@@ -22,10 +22,12 @@ unsafe extern "C" {
     ) -> llhttp_errno_t;
     unsafe fn llhttp_should_keep_alive(parser: *const llhttp_t) -> ::core::ffi::c_int;
     unsafe fn llhttp_get_error_reason(parser: *const llhttp_t) -> *const ::core::ffi::c_char;
+    unsafe fn llhttp_get_error_pos(parser: *const llhttp_t) -> *const ::core::ffi::c_char;
     unsafe fn llhttp_errno_name(err: llhttp_errno_t) -> *const ::core::ffi::c_char;
     unsafe fn llhttp_method_name(method: llhttp_method_t) -> *const ::core::ffi::c_char;
     unsafe fn uv_strerror(err: ::core::ffi::c_int) -> *const ::core::ffi::c_char;
     unsafe fn uv_close(handle: *mut uv_handle_t, close_cb: uv_close_cb);
+    unsafe fn uv_buf_init(base: *mut ::core::ffi::c_char, len: ::core::ffi::c_uint) -> uv_buf_t;
     unsafe fn uv_is_closing(handle: *const uv_handle_t) -> ::core::ffi::c_int;
     unsafe fn uv_tcp_init(_: *mut uv_loop_t, handle: *mut uv_tcp_t) -> ::core::ffi::c_int;
     unsafe fn uv_queue_work(
@@ -109,6 +111,11 @@ unsafe extern "C" {
     unsafe fn go2rtc_websocket_disconnected(conn: *mut libuv_connection_t);
     unsafe fn update_health_metrics(request_succeeded: bool);
     unsafe fn httpd_peer_is_trusted_proxy(req: *const http_request_t) -> bool;
+    unsafe fn httpd_authorize_global_action(
+        req: *const http_request_t,
+        res: *mut http_response_t,
+        action: authorization_action_t,
+    ) -> ::core::ffi::c_int;
     unsafe fn audit_log_sensitive_operation_begin(
         req: *const http_request_t,
         context: *mut audit_sensitive_operation_context_t,
@@ -136,6 +143,11 @@ unsafe extern "C" {
         __src: *const ::core::ffi::c_void,
         __n: size_t,
     ) -> *mut ::core::ffi::c_void;
+    unsafe fn memmove(
+        __dest: *mut ::core::ffi::c_void,
+        __src: *const ::core::ffi::c_void,
+        __n: size_t,
+    ) -> *mut ::core::ffi::c_void;
     unsafe fn strcmp(
         __s1: *const ::core::ffi::c_char,
         __s2: *const ::core::ffi::c_char,
@@ -148,6 +160,10 @@ unsafe extern "C" {
     unsafe fn strchr(
         __s: *const ::core::ffi::c_char,
         __c: ::core::ffi::c_int,
+    ) -> *mut ::core::ffi::c_char;
+    unsafe fn strstr(
+        __haystack: *const ::core::ffi::c_char,
+        __needle: *const ::core::ffi::c_char,
     ) -> *mut ::core::ffi::c_char;
     unsafe fn strtok_r(
         __s: *mut ::core::ffi::c_char,
@@ -164,10 +180,6 @@ unsafe extern "C" {
         __s2: *const ::core::ffi::c_char,
         __n: size_t,
     ) -> ::core::ffi::c_int;
-    unsafe fn strtod(
-        __nptr: *const ::core::ffi::c_char,
-        __endptr: *mut *mut ::core::ffi::c_char,
-    ) -> ::core::ffi::c_double;
     unsafe fn strtoull(
         __nptr: *const ::core::ffi::c_char,
         __endptr: *mut *mut ::core::ffi::c_char,
@@ -889,6 +901,7 @@ pub struct z_stream_s {
 }
 pub type z_stream = z_stream_s;
 pub type z_streamp = *mut z_stream;
+pub type atomic_bool = bool;
 #[derive(Copy, Clone)]
 #[repr(C)]
 pub struct system_health_policy_settings_t {
@@ -1140,6 +1153,7 @@ pub struct http_request_t {
     pub headers: [http_header_t; 50],
     pub num_headers: ::core::ffi::c_int,
     pub client_ip: [::core::ffi::c_char; 64],
+    pub is_tls: bool,
     pub request_id: [::core::ffi::c_char; 65],
     pub user_data: *mut ::core::ffi::c_void,
 }
@@ -1185,31 +1199,19 @@ pub struct libuv_server {
     pub listener: uv_tcp_t,
     pub stop_async: uv_async_t,
     pub config: http_server_config_t,
-    pub running: bool,
+    pub running: atomic_bool,
     pub owns_loop: bool,
-    pub shutting_down: bool,
+    pub shutting_down: atomic_bool,
     pub handlers: *mut C2Rust_Unnamed_11,
     pub handler_count: ::core::ffi::c_int,
     pub handler_capacity: ::core::ffi::c_int,
     pub tls_ctx: *mut ::core::ffi::c_void,
     pub thread: uv_thread_t,
-    pub thread_running: bool,
-}
-#[derive(Copy, Clone)]
-#[repr(C)]
-pub struct C2Rust_Unnamed_11 {
-    pub path: [::core::ffi::c_char; 256],
-    pub method: [::core::ffi::c_char; 16],
-    pub handler: request_handler_t,
-}
-pub type libuv_server_t = libuv_server;
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[repr(transparent)]
-pub struct write_complete_action_t(pub ::core::ffi::c_uint);
-impl write_complete_action_t {
-    pub const WRITE_ACTION_NONE: Self = Self(0);
-    pub const WRITE_ACTION_KEEP_ALIVE: Self = Self(1);
-    pub const WRITE_ACTION_CLOSE: Self = Self(2);
+    pub thread_running: atomic_bool,
+    pub thread_joinable: atomic_bool,
+    pub init_close_pending: ::core::ffi::c_uint,
+    pub connections: *mut libuv_connection,
+    pub destroy_pending: bool,
 }
 #[derive(Copy, Clone)]
 #[repr(C)]
@@ -1223,9 +1225,11 @@ pub struct libuv_connection {
     pub settings: llhttp_settings_t,
     pub request: http_request_t,
     pub response: http_response_t,
-    pub body_offset: size_t,
-    pub body_present: bool,
+    pub body_capacity: size_t,
+    pub unread_bytes: size_t,
     pub server: *mut libuv_server_t,
+    pub server_next: *mut libuv_connection,
+    pub server_prev: *mut libuv_connection,
     pub tls_session: *mut ::core::ffi::c_void,
     pub headers_complete: bool,
     pub message_complete: bool,
@@ -1234,6 +1238,7 @@ pub struct libuv_connection {
     pub keep_alive: bool,
     pub requests_handled: ::core::ffi::c_int,
     pub async_response_pending: bool,
+    pub file_serve_refs: ::core::ffi::c_uint,
     pub handler_on_worker: bool,
     pub close_completed: bool,
     pub go2rtc_websocket: *mut ::core::ffi::c_void,
@@ -1243,6 +1248,22 @@ pub struct libuv_connection {
     pub deferred_content_type: [::core::ffi::c_char; 128],
     pub deferred_extra_headers: [::core::ffi::c_char; 512],
     pub deferred_action: write_complete_action_t,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct write_complete_action_t(pub ::core::ffi::c_uint);
+impl write_complete_action_t {
+    pub const WRITE_ACTION_NONE: Self = Self(0);
+    pub const WRITE_ACTION_KEEP_ALIVE: Self = Self(1);
+    pub const WRITE_ACTION_CLOSE: Self = Self(2);
+}
+pub type libuv_server_t = libuv_server;
+#[derive(Copy, Clone)]
+#[repr(C)]
+pub struct C2Rust_Unnamed_11 {
+    pub path: [::core::ffi::c_char; 256],
+    pub method: [::core::ffi::c_char; 16],
+    pub handler: request_handler_t,
 }
 pub type libuv_connection_t = libuv_connection;
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1354,6 +1375,78 @@ pub const MAX_HEADERS: ::core::ffi::c_int = 50 as ::core::ffi::c_int;
 pub const LOG_COMPONENT: [::core::ffi::c_char; 5] =
     unsafe { ::core::mem::transmute::<[u8; 5], [::core::ffi::c_char; 5]>(*b"HTTP\0") };
 pub const HTTP_COMPRESSION_MIN_BYTES: ::core::ffi::c_int = 1024 as ::core::ffi::c_int;
+unsafe extern "C" fn parse_http_qvalue(
+    mut value: *const ::core::ffi::c_char,
+    mut out_quality: *mut ::core::ffi::c_double,
+) -> bool {
+    if value.is_null() || *value == 0 {
+        return r#false != 0;
+    }
+    let mut p: *const ::core::ffi::c_char = value;
+    if *p as ::core::ffi::c_int == '0' as ::core::ffi::c_int {
+        p = p.offset(1);
+        if *p as ::core::ffi::c_int == '\0' as ::core::ffi::c_int {
+            *out_quality = 0.0f64;
+            return r#true != 0;
+        }
+        if *p as ::core::ffi::c_int != '.' as ::core::ffi::c_int {
+            return r#false != 0;
+        }
+        p = p.offset(1);
+        let mut digits: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
+        while *p as ::core::ffi::c_int >= '0' as ::core::ffi::c_int
+            && *p as ::core::ffi::c_int <= '9' as ::core::ffi::c_int
+            && digits < 3 as ::core::ffi::c_int
+        {
+            p = p.offset(1);
+            digits += 1;
+        }
+        if *p as ::core::ffi::c_int != '\0' as ::core::ffi::c_int {
+            return r#false != 0;
+        }
+        let mut thousandths: ::core::ffi::c_uint = 0 as ::core::ffi::c_uint;
+        let mut place: ::core::ffi::c_uint = 100 as ::core::ffi::c_uint;
+        let mut digit: *const ::core::ffi::c_char = value.offset(2 as ::core::ffi::c_int as isize);
+        while digit < p {
+            thousandths = thousandths.wrapping_add(
+                ((*digit as ::core::ffi::c_int - '0' as ::core::ffi::c_int) as ::core::ffi::c_uint)
+                    .wrapping_mul(place),
+            );
+            digit = digit.offset(1);
+            place = place.wrapping_div(10 as ::core::ffi::c_uint);
+        }
+        *out_quality = thousandths as ::core::ffi::c_double / 1000.0f64;
+        return r#true != 0;
+    }
+    if *p as ::core::ffi::c_int == '1' as ::core::ffi::c_int {
+        p = p.offset(1);
+        if *p as ::core::ffi::c_int == '\0' as ::core::ffi::c_int {
+            *out_quality = 1.0f64;
+            return r#true != 0;
+        }
+        if *p as ::core::ffi::c_int != '.' as ::core::ffi::c_int {
+            return r#false != 0;
+        }
+        p = p.offset(1);
+        let mut digits_0: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
+        while *p as ::core::ffi::c_int >= '0' as ::core::ffi::c_int
+            && *p as ::core::ffi::c_int <= '9' as ::core::ffi::c_int
+            && digits_0 < 3 as ::core::ffi::c_int
+        {
+            if *p as ::core::ffi::c_int != '0' as ::core::ffi::c_int {
+                return r#false != 0;
+            }
+            p = p.offset(1);
+            digits_0 += 1;
+        }
+        if *p as ::core::ffi::c_int != '\0' as ::core::ffi::c_int {
+            return r#false != 0;
+        }
+        *out_quality = 1.0f64;
+        return r#true != 0;
+    }
+    return r#false != 0;
+}
 unsafe extern "C" fn request_accepts_gzip(mut request: *const http_request_t) -> bool {
     let mut header: *const ::core::ffi::c_char = http_request_get_header(
         request,
@@ -1422,16 +1515,20 @@ unsafe extern "C" fn request_accepts_gzip(mut request: *const http_request_t) ->
                     2 as size_t,
                 ) == 0 as ::core::ffi::c_int
                 {
+                    let mut quality_value: *mut ::core::ffi::c_char =
+                        parameter.offset(2 as ::core::ffi::c_int as isize);
                     let mut quality_end: *mut ::core::ffi::c_char =
-                        ::core::ptr::null_mut::<::core::ffi::c_char>();
-                    quality = strtod(
-                        parameter.offset(2 as ::core::ffi::c_int as isize),
-                        &raw mut quality_end,
-                    );
-                    if quality_end == parameter.offset(2 as ::core::ffi::c_int as isize)
-                        || quality < 0.0f64
-                        || quality > 1.0f64
+                        quality_value.offset(strlen(quality_value) as isize);
+                    while quality_end > quality_value
+                        && (*quality_end.offset(-1isize) as ::core::ffi::c_int
+                            == ' ' as ::core::ffi::c_int
+                            || *quality_end.offset(-1isize) as ::core::ffi::c_int
+                                == '\t' as ::core::ffi::c_int)
                     {
+                        quality_end = quality_end.offset(-1);
+                        *quality_end = '\0' as ::core::ffi::c_char;
+                    }
+                    if !parse_http_qvalue(quality_value, &raw mut quality) {
                         quality = 0.0f64;
                     }
                 }
@@ -1506,7 +1603,6 @@ unsafe extern "C" fn maybe_compress_response(
     mut response: *mut http_response_t,
 ) {
     if !g_config.web_compression_enabled
-        || !request_accepts_gzip(request)
         || response.is_null()
         || (*response).body.is_null()
         || (*response).body_length < HTTP_COMPRESSION_MIN_BYTES as size_t
@@ -1521,8 +1617,15 @@ unsafe extern "C" fn maybe_compress_response(
         || (*response).status_code == 204 as ::core::ffi::c_int
         || (*response).status_code == 206 as ::core::ffi::c_int
         || (*response).status_code == 304 as ::core::ffi::c_int
-        || (*request).method.0 == http_method_t::HTTP_METHOD_HEAD.0
     {
+        return;
+    }
+    http_response_add_header(
+        response,
+        b"Vary\0".as_ptr() as *const ::core::ffi::c_char,
+        b"Accept-Encoding\0".as_ptr() as *const ::core::ffi::c_char,
+    );
+    if !request_accepts_gzip(request) {
         return;
     }
     let mut stream: z_stream = z_stream_s {
@@ -1582,11 +1685,6 @@ unsafe extern "C" fn maybe_compress_response(
         response,
         b"Content-Encoding\0".as_ptr() as *const ::core::ffi::c_char,
         b"gzip\0".as_ptr() as *const ::core::ffi::c_char,
-    );
-    http_response_add_header(
-        response,
-        b"Vary\0".as_ptr() as *const ::core::ffi::c_char,
-        b"Accept-Encoding\0".as_ptr() as *const ::core::ffi::c_char,
     );
 }
 #[unsafe(no_mangle)]
@@ -1690,6 +1788,11 @@ pub unsafe extern "C" fn libuv_connection_create(
     http_request_init(&raw mut (*conn).request);
     http_response_init(&raw mut (*conn).response);
     (*conn).keep_alive = r#true != 0;
+    (*conn).server_next = (*server).connections as *mut libuv_connection;
+    if !(*server).connections.is_null() {
+        (*(*server).connections).server_prev = conn as *mut libuv_connection;
+    }
+    (*server).connections = conn as *mut libuv_connection;
     return conn;
 }
 #[unsafe(no_mangle)]
@@ -1707,6 +1810,8 @@ pub unsafe extern "C" fn libuv_connection_reset(mut conn: *mut libuv_connection_
     go2rtc_websocket_disconnected(conn);
     recording_archive_disconnected(conn);
     http_response_free(&raw mut (*conn).response);
+    safe_free((*conn).request.body);
+    (*conn).body_capacity = 0 as size_t;
     http_request_init(&raw mut (*conn).request);
     http_response_init(&raw mut (*conn).response);
     safe_strcpy(
@@ -1720,9 +1825,21 @@ pub unsafe extern "C" fn libuv_connection_reset(mut conn: *mut libuv_connection_
     (*conn).message_complete = r#false != 0;
     (*conn).current_header_field[0usize] = '\0' as ::core::ffi::c_char;
     (*conn).current_header_field_len = 0 as size_t;
+    let mut unread: size_t = (*conn).unread_bytes;
+    if unread > 0 as size_t && unread <= (*conn).recv_buffer_used {
+        memmove(
+            (*conn).recv_buffer as *mut ::core::ffi::c_void,
+            (*conn)
+                .recv_buffer
+                .offset((*conn).recv_buffer_used as isize)
+                .offset(-(unread as isize)) as *const ::core::ffi::c_void,
+            unread,
+        );
+    } else {
+        unread = 0 as size_t;
+    }
     (*conn).recv_buffer_used = 0 as size_t;
-    (*conn).body_offset = 0 as size_t;
-    (*conn).body_present = r#false != 0;
+    (*conn).unread_bytes = 0 as size_t;
     (*conn).handler_on_worker = r#false != 0;
     (*conn).deferred_file_serve = r#false != 0;
     (*conn).async_response_pending = r#false != 0;
@@ -1740,6 +1857,15 @@ pub unsafe extern "C" fn libuv_connection_reset(mut conn: *mut libuv_connection_
                     as unsafe extern "C" fn(*mut uv_stream_t, ssize_t, *const uv_buf_t) -> (),
             ),
         );
+        if unread > 0 as size_t {
+            let mut pending: uv_buf_t =
+                uv_buf_init((*conn).recv_buffer, unread as ::core::ffi::c_uint);
+            libuv_read_cb(
+                &raw mut (*conn).handle as *mut uv_stream_t,
+                unread as ssize_t,
+                &raw mut pending,
+            );
+        }
     }
 }
 #[unsafe(no_mangle)]
@@ -1761,9 +1887,18 @@ pub unsafe extern "C" fn libuv_connection_destroy(mut conn: *mut libuv_connectio
     if conn.is_null() {
         return;
     }
+    if !(*conn).server_prev.is_null() {
+        (*(*conn).server_prev).server_next = (*conn).server_next;
+    } else if !(*conn).server.is_null() && (*(*conn).server).connections == conn {
+        (*(*conn).server).connections = (*conn).server_next as *mut libuv_connection;
+    }
+    if !(*conn).server_next.is_null() {
+        (*(*conn).server_next).server_prev = (*conn).server_prev;
+    }
     go2rtc_websocket_disconnected(conn);
     recording_archive_disconnected(conn);
     http_response_free(&raw mut (*conn).response);
+    safe_free((*conn).request.body);
     libuv_tls_session_free(conn);
     if !(*conn).recv_buffer.is_null() {
         safe_free((*conn).recv_buffer as *mut ::core::ffi::c_void);
@@ -1783,7 +1918,10 @@ pub unsafe extern "C" fn libuv_close_cb(mut handle: *mut uv_handle_t) {
             (*conn).requests_handled,
         );
         (*conn).close_completed = r#true != 0;
-        if !(*conn).handler_on_worker {
+        if !(*conn).handler_on_worker
+            && !(*conn).async_response_pending
+            && (*conn).file_serve_refs == 0 as ::core::ffi::c_uint
+        {
             libuv_connection_destroy(conn);
         }
     }
@@ -1855,6 +1993,22 @@ pub unsafe extern "C" fn libuv_read_cb(
         llhttp_execute(&raw mut (*conn).parser, (*buf).base, nread as size_t);
     if err.0 != llhttp_errno::HPE_OK.0 {
         if err.0 == llhttp_errno::HPE_PAUSED.0 {
+            let mut next: *const ::core::ffi::c_char =
+                llhttp_get_error_pos(&raw mut (*conn).parser);
+            (*conn).unread_bytes = 0 as size_t;
+            if !next.is_null() && next >= (*buf).base && next <= (*buf).base.offset(nread as isize)
+            {
+                (*conn).unread_bytes =
+                    (*buf).base.offset(nread as isize).offset_from(next) as size_t;
+            }
+            if (*conn).unread_bytes > 0 as size_t {
+                memmove(
+                    (*conn).recv_buffer as *mut ::core::ffi::c_void,
+                    next as *const ::core::ffi::c_void,
+                    (*conn).unread_bytes,
+                );
+            }
+            (*conn).recv_buffer_used = (*conn).unread_bytes;
             return;
         }
         if err.0 == llhttp_errno::HPE_CLOSED_CONNECTION.0 {
@@ -1889,6 +2043,8 @@ pub unsafe extern "C" fn libuv_read_cb(
         );
         return;
     }
+    (*conn).unread_bytes = 0 as size_t;
+    (*conn).recv_buffer_used = 0 as size_t;
 }
 unsafe extern "C" fn request_path_has_dot_segment(mut path: *const ::core::ffi::c_char) -> bool {
     if path.is_null() {
@@ -2175,20 +2331,48 @@ unsafe extern "C" fn on_body(
     mut length: size_t,
 ) -> ::core::ffi::c_int {
     let mut conn: *mut libuv_connection_t = (*parser).data as *mut libuv_connection_t;
-    if !(*conn).body_present {
-        if at >= (*conn).recv_buffer
-            && at
-                <= (*conn)
-                    .recv_buffer
-                    .offset((*conn).recv_buffer_size as isize)
-        {
-            (*conn).body_offset = at.offset_from((*conn).recv_buffer) as size_t;
-            (*conn).body_present = r#true != 0;
-            (*conn).request.body_len = length;
-        }
-    } else {
-        (*conn).request.body_len = (*conn).request.body_len.wrapping_add(length);
+    if length == 0 as size_t {
+        return 0 as ::core::ffi::c_int;
     }
+    let mut old_len: size_t = (*conn).request.body_len;
+    if length > LIBUV_RECV_BUFFER_MAX.wrapping_sub(old_len) {
+        return llhttp_errno::HPE_USER.0 as ::core::ffi::c_int;
+    }
+    let mut required: size_t = old_len.wrapping_add(length).wrapping_add(1 as size_t);
+    if required > (*conn).body_capacity {
+        let max_capacity: size_t = LIBUV_RECV_BUFFER_MAX.wrapping_add(1 as size_t);
+        let mut new_capacity: size_t = if (*conn).body_capacity != 0 {
+            (*conn).body_capacity
+        } else {
+            1024 as size_t
+        };
+        while new_capacity < required {
+            if new_capacity > max_capacity.wrapping_div(2 as size_t) {
+                new_capacity = max_capacity;
+                break;
+            } else {
+                new_capacity = new_capacity.wrapping_mul(2 as size_t);
+            }
+        }
+        if new_capacity < required {
+            return llhttp_errno::HPE_USER.0 as ::core::ffi::c_int;
+        }
+        let mut new_body: *mut ::core::ffi::c_char =
+            safe_realloc((*conn).request.body, new_capacity) as *mut ::core::ffi::c_char;
+        if new_body.is_null() {
+            return llhttp_errno::HPE_USER.0 as ::core::ffi::c_int;
+        }
+        (*conn).request.body = new_body as *mut ::core::ffi::c_void;
+        (*conn).body_capacity = new_capacity;
+    }
+    let mut body: *mut ::core::ffi::c_char = (*conn).request.body as *mut ::core::ffi::c_char;
+    memcpy(
+        body.offset(old_len as isize) as *mut ::core::ffi::c_void,
+        at as *const ::core::ffi::c_void,
+        length,
+    );
+    *body.offset(old_len.wrapping_add(length) as isize) = '\0' as ::core::ffi::c_char;
+    (*conn).request.body_len = old_len.wrapping_add(length);
     return 0 as ::core::ffi::c_int;
 }
 unsafe extern "C" fn path_matches_pattern(
@@ -2266,12 +2450,12 @@ unsafe extern "C" fn handler_after_work_cb(
     safe_free(hw as *mut ::core::ffi::c_void);
     (*conn).handler_on_worker = r#false != 0;
     if (*conn).close_completed {
-        libuv_connection_destroy(conn);
+        if (*conn).file_serve_refs == 0 as ::core::ffi::c_uint && !(*conn).async_response_pending {
+            libuv_connection_destroy(conn);
+        }
         return;
     }
-    if ::core::ptr::read_volatile::<bool>(&raw const (*(*conn).server).shutting_down)
-        as ::core::ffi::c_int
-        != 0
+    if (*(*conn).server).shutting_down as ::core::ffi::c_int != 0
         || uv_is_closing(&raw mut (*conn).handle as *mut uv_handle_t) != 0
     {
         libuv_connection_close(conn);
@@ -2359,14 +2543,52 @@ unsafe extern "C" fn static_file_resolve_handler(
 ) {
     let mut conn: *mut libuv_connection_t = (*req).user_data as *mut libuv_connection_t;
     let mut server: *const libuv_server_t = (*conn).server;
+    if !strstr(
+        &raw const (*req).path as *const ::core::ffi::c_char,
+        b"//\0".as_ptr() as *const ::core::ffi::c_char,
+    )
+    .is_null()
+    {
+        http_response_set_json_error(
+            res,
+            400 as ::core::ffi::c_int,
+            b"Bad Request\0".as_ptr() as *const ::core::ffi::c_char,
+        );
+        return;
+    }
+    if strcmp(
+        &raw const (*req).path as *const ::core::ffi::c_char,
+        b"/backups\0".as_ptr() as *const ::core::ffi::c_char,
+    ) == 0 as ::core::ffi::c_int
+        || strncmp(
+            &raw const (*req).path as *const ::core::ffi::c_char,
+            b"/backups/\0".as_ptr() as *const ::core::ffi::c_char,
+            9 as size_t,
+        ) == 0 as ::core::ffi::c_int
+    {
+        if httpd_authorize_global_action(req, res, authorization_action_t::AUTHZ_SYSTEM_ADMIN) == 0
+        {
+            return;
+        }
+    }
     let mut file_path: [::core::ffi::c_char; 512] = [0; 512];
-    snprintf(
+    let mut file_path_written: ::core::ffi::c_int = snprintf(
         &raw mut file_path as *mut ::core::ffi::c_char,
         ::core::mem::size_of::<[::core::ffi::c_char; 512]>(),
         b"%s%s\0".as_ptr() as *const ::core::ffi::c_char,
         (*server).config.web_root,
         &raw const (*req).path as *const ::core::ffi::c_char,
     );
+    if file_path_written < 0 as ::core::ffi::c_int
+        || file_path_written as size_t >= ::core::mem::size_of::<[::core::ffi::c_char; 512]>()
+    {
+        http_response_set_json_error(
+            res,
+            400 as ::core::ffi::c_int,
+            b"Bad Request\0".as_ptr() as *const ::core::ffi::c_char,
+        );
+        return;
+    }
     let mut st: stat = stat {
         st_dev: 0,
         st_ino: 0,
@@ -2399,13 +2621,23 @@ unsafe extern "C" fn static_file_resolve_handler(
     if original_exists as ::core::ffi::c_int != 0
         && st.st_mode & __S_IFMT as __mode_t == 0o40000 as __mode_t
     {
-        snprintf(
+        file_path_written = snprintf(
             &raw mut file_path as *mut ::core::ffi::c_char,
             ::core::mem::size_of::<[::core::ffi::c_char; 512]>(),
             b"%s%s/index.html\0".as_ptr() as *const ::core::ffi::c_char,
             (*server).config.web_root,
             &raw const (*req).path as *const ::core::ffi::c_char,
         );
+        if file_path_written < 0 as ::core::ffi::c_int
+            || file_path_written as size_t >= ::core::mem::size_of::<[::core::ffi::c_char; 512]>()
+        {
+            http_response_set_json_error(
+                res,
+                400 as ::core::ffi::c_int,
+                b"Bad Request\0".as_ptr() as *const ::core::ffi::c_char,
+            );
+            return;
+        }
         original_exists = stat(&raw mut file_path as *mut ::core::ffi::c_char, &raw mut st)
             == 0 as ::core::ffi::c_int
             && st.st_mode & __S_IFMT as __mode_t == 0o100000 as __mode_t;
@@ -2523,18 +2755,11 @@ unsafe extern "C" fn static_file_resolve_handler(
 unsafe extern "C" fn on_message_complete(mut parser: *mut llhttp_t) -> ::core::ffi::c_int {
     let mut conn: *mut libuv_connection_t = (*parser).data as *mut libuv_connection_t;
     (*conn).message_complete = r#true != 0;
-    if (*conn).body_present {
-        (*conn).request.body =
-            (*conn).recv_buffer.offset((*conn).body_offset as isize) as *mut ::core::ffi::c_void;
-    } else {
-        (*conn).request.body = NULL;
-        (*conn).request.body_len = 0 as size_t;
-    }
     let mut server: *mut libuv_server_t = (*conn).server;
     let mut handler: request_handler_t = None;
     let mut i: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
-    's_67: while i < (*server).handler_count {
-        's_36: {
+    's_44: while i < (*server).handler_count {
+        's_13: {
             if (*(*server).handlers.offset(i as isize)).method[0usize] as ::core::ffi::c_int
                 != '\0' as ::core::ffi::c_int
             {
@@ -2543,8 +2768,14 @@ unsafe extern "C" fn on_message_complete(mut parser: *mut llhttp_t) -> ::core::f
                         as *mut ::core::ffi::c_char,
                     &raw mut (*conn).request.method_str as *mut ::core::ffi::c_char,
                 ) != 0 as ::core::ffi::c_int
+                    && !((*conn).request.method.0 == http_method_t::HTTP_METHOD_HEAD.0
+                        && strcmp(
+                            &raw mut (*(*server).handlers.offset(i as isize)).method
+                                as *mut ::core::ffi::c_char,
+                            b"GET\0".as_ptr() as *const ::core::ffi::c_char,
+                        ) == 0 as ::core::ffi::c_int)
                 {
-                    break 's_36;
+                    break 's_13;
                 }
             }
             if path_matches_pattern(
@@ -2552,7 +2783,7 @@ unsafe extern "C" fn on_message_complete(mut parser: *mut llhttp_t) -> ::core::f
                 &raw mut (*(*server).handlers.offset(i as isize)).path as *mut ::core::ffi::c_char,
             ) {
                 handler = (*(*server).handlers.offset(i as isize)).handler;
-                break 's_67;
+                break 's_44;
             }
         }
         i += 1;
@@ -2598,7 +2829,7 @@ unsafe extern "C" fn on_message_complete(mut parser: *mut llhttp_t) -> ::core::f
             b"Service temporarily unavailable\0".as_ptr() as *const ::core::ffi::c_char,
         );
         libuv_send_response_ex(conn, &raw mut (*conn).response, action);
-        return llhttp_errno::HPE_OK.0 as ::core::ffi::c_int;
+        return llhttp_errno::HPE_PAUSED.0 as ::core::ffi::c_int;
     }
     if handler.is_some() {
         libuv_connection_read_stop(conn);
@@ -2618,7 +2849,7 @@ unsafe extern "C" fn on_message_complete(mut parser: *mut llhttp_t) -> ::core::f
                 b"Internal Server Error\0".as_ptr() as *const ::core::ffi::c_char,
             );
             libuv_send_response_ex(conn, &raw mut (*conn).response, action);
-            return llhttp_errno::HPE_OK.0 as ::core::ffi::c_int;
+            return llhttp_errno::HPE_PAUSED.0 as ::core::ffi::c_int;
         }
         (*hw).work.data = hw as *mut ::core::ffi::c_void;
         (*hw).conn = conn;
@@ -2656,7 +2887,7 @@ unsafe extern "C" fn on_message_complete(mut parser: *mut llhttp_t) -> ::core::f
                 b"Internal Server Error\0".as_ptr() as *const ::core::ffi::c_char,
             );
             libuv_send_response_ex(conn, &raw mut (*conn).response, action);
-            return llhttp_errno::HPE_OK.0 as ::core::ffi::c_int;
+            return llhttp_errno::HPE_PAUSED.0 as ::core::ffi::c_int;
         }
         return llhttp_errno::HPE_PAUSED.0 as ::core::ffi::c_int;
     } else {
@@ -2677,7 +2908,7 @@ unsafe extern "C" fn on_message_complete(mut parser: *mut llhttp_t) -> ::core::f
                 b"Internal Server Error\0".as_ptr() as *const ::core::ffi::c_char,
             );
             libuv_send_response_ex(conn, &raw mut (*conn).response, action);
-            return llhttp_errno::HPE_OK.0 as ::core::ffi::c_int;
+            return llhttp_errno::HPE_PAUSED.0 as ::core::ffi::c_int;
         }
         (*hw_0).work.data = hw_0 as *mut ::core::ffi::c_void;
         (*hw_0).conn = conn;
@@ -2718,7 +2949,7 @@ unsafe extern "C" fn on_message_complete(mut parser: *mut llhttp_t) -> ::core::f
                 b"Internal Server Error\0".as_ptr() as *const ::core::ffi::c_char,
             );
             libuv_send_response_ex(conn, &raw mut (*conn).response, action);
-            return llhttp_errno::HPE_OK.0 as ::core::ffi::c_int;
+            return llhttp_errno::HPE_PAUSED.0 as ::core::ffi::c_int;
         }
         return llhttp_errno::HPE_PAUSED.0 as ::core::ffi::c_int;
     };

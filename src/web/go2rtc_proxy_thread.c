@@ -37,6 +37,7 @@
 #include "web/api_handlers_go2rtc_proxy.h"
 #include "web/httpd_utils.h"
 #include "web/libuv_connection.h"
+#include "web/libuv_tls.h"
 #include "web/request_response.h"
 #include "core/config.h"
 #define LOG_COMPONENT "go2rtcProxy"
@@ -65,6 +66,7 @@ typedef struct proxy_thread_ctx {
     char url[2048];
     char media_lease[37];
     bool media_policy_ack;
+    bool header_block_is_informational;
     bool incompatible_media_policy;
     char method[16];
     char *body;                 // malloc'd copy, NULL if no body
@@ -82,6 +84,7 @@ typedef struct proxy_thread_ctx {
     // Response populated by the worker thread
     char *response_buffer;      // malloc'd body, may be NULL
     size_t response_size;
+    size_t response_capacity;
     char response_content_type[256];
     long http_code;
     bool error;
@@ -128,13 +131,31 @@ static size_t proxy_write_cb(void *contents, size_t size, size_t nmemb, void *us
         return 0;
     }
 
-    char *new_buf = realloc(ctx->response_buffer, ctx->response_size + total);
-    if (!new_buf) {
-        log_error("go2rtc proxy thread: Response buffer realloc failed");
-        ctx->error = true;
-        return 0;
+    size_t required = ctx->response_size + total;
+    if (required > ctx->response_capacity) {
+        size_t new_cap = ctx->response_capacity ? ctx->response_capacity : 1024;
+        while (new_cap < required) {
+            if (new_cap >= PROXY_MAX_RESPONSE_BYTES / 2) {
+                new_cap = PROXY_MAX_RESPONSE_BYTES;
+                break;
+            }
+            new_cap *= 2;
+        }
+        if (new_cap < required || new_cap > PROXY_MAX_RESPONSE_BYTES) {
+            log_warn("go2rtc proxy thread: upstream response exceeds buffer limit");
+            ctx->error = true;
+            return 0;
+        }
+        char *new_buf = realloc(ctx->response_buffer, new_cap);
+        if (!new_buf) {
+            log_error("go2rtc proxy thread: Response buffer realloc failed");
+            ctx->error = true;
+            return 0;
+        }
+        ctx->response_buffer = new_buf;
+        ctx->response_capacity = new_cap;
     }
-    ctx->response_buffer = new_buf;
+
     memcpy(ctx->response_buffer + ctx->response_size, contents, total);
     ctx->response_size += total;
     return total;
@@ -144,11 +165,42 @@ static size_t proxy_header_cb(char *buffer, size_t size, size_t nitems, void *us
     size_t total = size * nitems;
     proxy_thread_ctx_t *ctx = (proxy_thread_ctx_t *)userp;
 
-    if (total == sizeof("X-LightNVR-Media-Policy: 1\r\n") - 1 && strncasecmp(buffer, "X-LightNVR-Media-Policy: 1\r\n", total) == 0)
-        ctx->media_policy_ack = true;
-    if (total > 14 && strncasecmp(buffer, "Content-Type:", 13) == 0) {
+    if (total >= 12 && strncasecmp(buffer, "HTTP/", 5) == 0) {
+        /* libcurl's header buffer is length-delimited, not NUL-terminated. */
+        const char *space = memchr(buffer, ' ', total);
+        int code = 0;
+        if (space && (size_t)(buffer + total - space) >= 4 &&
+            space[1] >= '0' && space[1] <= '9' &&
+            space[2] >= '0' && space[2] <= '9' &&
+            space[3] >= '0' && space[3] <= '9')
+            code = (space[1] - '0') * 100 + (space[2] - '0') * 10 + space[3] - '0';
+        ctx->header_block_is_informational = code >= 100 && code < 200;
+        ctx->media_policy_ack = false;
+        ctx->response_content_type[0] = '\0';
+        return total;
+    }
+
+    if (!ctx->header_block_is_informational) {
+        const char *colon = memchr(buffer, ':', total);
+        if (colon) {
+            size_t name_len = (size_t)(colon - buffer);
+            if (name_len == sizeof("X-LightNVR-Media-Policy") - 1 &&
+                strncasecmp(buffer, "X-LightNVR-Media-Policy", name_len) == 0) {
+                const char *val = colon + 1;
+                const char *end = buffer + total;
+                while (val < end && (*val == ' ' || *val == '\t')) val++;
+                while (end > val &&
+                       (end[-1] == '\r' || end[-1] == '\n' || end[-1] == ' ' || end[-1] == '\t'))
+                    end--;
+                if ((size_t)(end - val) == 1 && val[0] == '1')
+                    ctx->media_policy_ack = true;
+            }
+        }
+    }
+    if (!ctx->header_block_is_informational &&
+        total > 14 && strncasecmp(buffer, "Content-Type:", 13) == 0) {
         const char *val = buffer + 13;
-        while (*val == ' ' || *val == '\t') val++;
+        while (val < buffer + total && (*val == ' ' || *val == '\t')) val++;
         size_t len = total - (size_t)(val - buffer);
         while (len > 0 && (val[len - 1] == '\r' || val[len - 1] == '\n')) len--;
         if (len >= sizeof(ctx->response_content_type))
@@ -291,11 +343,21 @@ static void *proxy_worker_thread(void *arg) {
         curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
     }
 
-    if (strcmp(ctx->method, "POST") == 0) {
+    if (strcmp(ctx->method, "GET") == 0) {
+        curl_easy_setopt(curl, CURLOPT_HTTPGET, 1L);
+    } else if (strcmp(ctx->method, "HEAD") == 0) {
+        curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, "HEAD");
+        curl_easy_setopt(curl, CURLOPT_NOBODY, 1L);
+    } else if (strcmp(ctx->method, "OPTIONS") == 0) {
+        curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, "OPTIONS");
+    } else if (strcmp(ctx->method, "POST") == 0) {
         curl_easy_setopt(curl, CURLOPT_POST, 1L);
         if (ctx->body && ctx->body_len > 0) {
             curl_easy_setopt(curl, CURLOPT_POSTFIELDS, ctx->body);
             curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, (long)ctx->body_len);
+        } else {
+            curl_easy_setopt(curl, CURLOPT_POSTFIELDS, "");
+            curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, 0L);
         }
     } else if (strcmp(ctx->method, "PUT") == 0) {
         curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, "PUT");
@@ -305,6 +367,9 @@ static void *proxy_worker_thread(void *arg) {
         }
     } else if (strcmp(ctx->method, "DELETE") == 0) {
         curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, "DELETE");
+    } else {
+        log_warn("go2rtc proxy thread: unsupported method: %s", ctx->method);
+        ctx->error = true;
     }
 
     if (ctx->content_type[0] != '\0') {
@@ -315,15 +380,18 @@ static void *proxy_worker_thread(void *arg) {
     }
 
     {
-        CURLcode cres = curl_easy_perform(curl);
-        curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &ctx->http_code);
+        CURLcode cres = CURLE_OK;
+        if (!ctx->error) {
+            cres = curl_easy_perform(curl);
+            curl_easy_getinfo(curl, CURLINFO_RESPONSE_CODE, &ctx->http_code);
+        }
         if (headers) curl_slist_free_all(headers);
         curl_easy_cleanup(curl);
         if (cres != CURLE_OK) {
             log_warn("go2rtc proxy thread: curl failed: %s", curl_easy_strerror(cres));
             ctx->error = true;
         } else if (ctx->error) {
-            log_warn("go2rtc proxy thread: response buffering failed");
+            log_warn("go2rtc proxy thread: request or response processing failed");
         } else if (ctx->media_lease[0] && ctx->http_code >= 200 &&
                    ctx->http_code < 300 && !ctx->media_policy_ack) {
             log_warn("%s (HTTP %ld)", GO2RTC_MEDIA_POLICY_ERROR, ctx->http_code);
@@ -387,23 +455,28 @@ static void proxy_async_cb(uv_async_t *handle) {
                 ctx->incompatible_media_policy ? GO2RTC_MEDIA_POLICY_ERROR :
                 "Proxy error: go2rtc is not responding");
         } else {
-            conn->response.status_code = (int)ctx->http_code;
-            if (ctx->response_content_type[0] != '\0') {
-                safe_strcpy(conn->response.content_type, ctx->response_content_type,
-                        sizeof(conn->response.content_type), 0);
+            if (ctx->http_code >= 300 && ctx->http_code < 400) {
+                http_response_set_json_error(&conn->response, 502,
+                    "Proxy error: upstream redirect is not supported");
+            } else {
+                conn->response.status_code = (int)ctx->http_code;
+                if (ctx->response_content_type[0] != '\0') {
+                    safe_strcpy(conn->response.content_type, ctx->response_content_type,
+                            sizeof(conn->response.content_type), 0);
+                }
+                http_response_add_header(&conn->response, "Access-Control-Allow-Origin", "*");
+                http_response_add_header(&conn->response, "Access-Control-Allow-Methods",
+                                         "GET, POST, PUT, DELETE, OPTIONS");
+                http_response_add_header(&conn->response, "Access-Control-Allow-Headers",
+                                         "Content-Type, Authorization");
+                // Transfer buffer ownership to the response (freed by http_response_free)
+                conn->response.body = ctx->response_buffer;
+                conn->response.body_length = ctx->response_size;
+                conn->response.body_allocated = true;
+                ctx->response_buffer = NULL;  // ownership transferred
+                log_debug("go2rtc proxy thread: %s -> %ld (%zu bytes)",
+                          ctx->url, ctx->http_code, ctx->response_size);
             }
-            http_response_add_header(&conn->response, "Access-Control-Allow-Origin", "*");
-            http_response_add_header(&conn->response, "Access-Control-Allow-Methods",
-                                     "GET, POST, PUT, DELETE, OPTIONS");
-            http_response_add_header(&conn->response, "Access-Control-Allow-Headers",
-                                     "Content-Type, Authorization");
-            // Transfer buffer ownership to the response (freed by http_response_free)
-            conn->response.body = ctx->response_buffer;
-            conn->response.body_length = ctx->response_size;
-            conn->response.body_allocated = true;
-            ctx->response_buffer = NULL;  // ownership transferred
-            log_debug("go2rtc proxy thread: %s -> %ld (%zu bytes)",
-                      ctx->url, ctx->http_code, ctx->response_size);
         }
 
         conn->async_response_pending = false;
@@ -480,6 +553,7 @@ int go2rtc_proxy_thread_submit(libuv_connection_t *conn, write_complete_action_t
         return -1;
     }
     ctx->request = *req;
+    ctx->request.is_tls = libuv_connection_is_tls(conn);
     ctx->request.user_data = NULL;
     ctx->request.body = NULL;
     ctx->request.body_len = 0;

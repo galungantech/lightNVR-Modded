@@ -22,19 +22,20 @@
 #include <sys/utsname.h>
 #include <sys/socket.h>
 #include <sys/prctl.h>
+#include <sys/syscall.h>
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <limits.h>
 #include <pthread.h>
 #include <time.h>
 #include <stdatomic.h>
+#include <poll.h>
 
 #include "core/version.h"
 #include "core/config.h"
 #include "core/logger.h"
 #include "core/daemon.h"
 #include "core/shutdown_coordinator.h"
-#include "core/signal_safe.h"
 #include "core/curl_init.h"
 #include "core/event_bus.h"
 #include "core/event_identity.h"
@@ -126,6 +127,58 @@ _Atomic bool restart_requested = false;
 _Static_assert(ATOMIC_BOOL_LOCK_FREE == 2,
                "signal handlers require lock-free atomic bool");
 
+static bool is_process_alive_or_non_zombie(pid_t pid) {
+    if (kill(pid, 0) != 0) {
+        return false;
+    }
+
+    char stat_path[64];
+    snprintf(stat_path, sizeof(stat_path), "/proc/%ld/stat", (long)pid);
+
+    FILE *fp = fopen(stat_path, "r");
+    if (fp == NULL) {
+        // If procfs is unavailable or raced, keep legacy behavior.
+        return true;
+    }
+
+    char buf[512];
+    if (fgets(buf, sizeof(buf), fp) == NULL) {
+        fclose(fp);
+        return true;
+    }
+    fclose(fp);
+
+    // /proc/<pid>/stat format: pid (comm) state ...
+    // Find the closing ')' of comm, then read the following state char.
+    char *rp = strrchr(buf, ')');
+    if (rp == NULL || rp[1] != ' ') {
+        return true;
+    }
+    char state = rp[2];
+    return state != 'Z';
+}
+
+static int open_pidfd_for_pid(pid_t pid) {
+#ifdef SYS_pidfd_open
+    return (int)syscall(SYS_pidfd_open, pid, 0);
+#else
+    (void)pid;
+    errno = ENOSYS;
+    return -1;
+#endif
+}
+
+static int send_signal_via_pidfd(int pidfd, int sig) {
+#ifdef SYS_pidfd_send_signal
+    return (int)syscall(SYS_pidfd_send_signal, pidfd, sig, NULL, 0);
+#else
+    (void)pidfd;
+    (void)sig;
+    errno = ENOSYS;
+    return -1;
+#endif
+}
+
 // Store original argc/argv for restart functionality
 static int saved_argc = 0;
 static char **saved_argv = NULL;
@@ -144,7 +197,7 @@ http_server_handle_t http_server = NULL;
 
 // Improved signal handler with phased shutdown approach
 // IMPORTANT: This handler must be async-signal-safe - no mutex operations!
-// Only use: write(), _exit(), alarm(), volatile sig_atomic_t, and lock-free
+// Only use: _exit(), volatile sig_atomic_t, and lock-free
 // C11 atomics (ATOMIC_BOOL_LOCK_FREE == 2 is asserted above)
 static void signal_handler(int sig) {
     (void)sig; // Suppress unused parameter warning
@@ -158,21 +211,15 @@ static void signal_handler(int sig) {
     }
 
     // Check if we're already shutting down
-    // Use volatile sig_atomic_t to ensure visibility across signal invocations
-    static volatile sig_atomic_t shutdown_in_progress = 0;
+    // Use a lock-free atomic flag and atomic_exchange so only one handler
+    // invocation can observe "first signal" across all threads.
+    static _Atomic bool shutdown_in_progress = false;
 
-    if (shutdown_in_progress) {
+    if (atomic_exchange(&shutdown_in_progress, true)) {
         // Second signal during shutdown - force exit immediately
         // Using _exit() is async-signal-safe
-        signal_safe_write("[SIGNAL] Received signal during shutdown, forcing immediate exit\n");
         _exit(1);
     }
-
-    // Mark that we're in the process of shutting down
-    shutdown_in_progress = 1;
-
-    // Write to stderr (async-signal-safe)
-    signal_safe_write("[SIGNAL] Received shutdown signal, initiating shutdown...\n");
 
     // IMPORTANT: Do NOT call initiate_shutdown() here!
     // initiate_shutdown() uses pthread_mutex_lock() and log_info() which are NOT async-signal-safe
@@ -202,11 +249,10 @@ static void signal_handler(int sig) {
 // Shutdown deadlines belong to start_shutdown_watchdog_thread().
 static void alarm_handler(int sig) {
     (void)sig;
-    signal_safe_write("[SIGNAL] Stray SIGALRM caught at top level (harmless, ignored)\n");
 }
 
 // How long a graceful shutdown gets before the watchdog force-kills the
-// process group. Must outlast the deliberate, non-abortable final backup
+// LightNVR process. Must outlast the deliberate, non-abortable final backup
 // shutdown_database() takes before exiting -- on a multi-gigabyte database
 // this has been observed to take up to ~9-10 minutes in production. A
 // systemd unit wrapping this service in production MUST set TimeoutStopSec
@@ -220,7 +266,7 @@ static void alarm_handler(int sig) {
 
 // Runs for the lifetime of the process, polling `running` once a second.
 // Once it goes false, starts counting down SHUTDOWN_WATCHDOG_TIMEOUT_SECONDS
-// and force-kills the process group if the process hasn't exited on its own
+// and force-kills the LightNVR process if it hasn't exited on its own
 // by the time that elapses (this thread simply vanishes along with every
 // other thread on a normal exit, so it never fires in the common case).
 //
@@ -248,9 +294,10 @@ static void *shutdown_watchdog_thread_func(void *arg) {
                 shutdown_started_at = now;
                 shutdown_started = true;
             } else if (now.tv_sec - shutdown_started_at.tv_sec >= SHUTDOWN_WATCHDOG_TIMEOUT_SECONDS) {
-                log_error("Shutdown watchdog: graceful shutdown did not complete within %d seconds, "
-                          "force-killing process group", SHUTDOWN_WATCHDOG_TIMEOUT_SECONDS);
-                kill(0, SIGKILL);
+                // Do not perform blocking I/O on the deadline-enforcement path.
+                // stderr may be a full pipe or stalled device, which could block
+                // indefinitely and prevent the watchdog from delivering SIGKILL.
+                kill(getpid(), SIGKILL);
                 _exit(EXIT_FAILURE);
             }
         }
@@ -264,8 +311,9 @@ static void start_shutdown_watchdog_thread(void) {
     pthread_attr_t attr;
     pthread_attr_init(&attr);
     pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
-    if (pthread_create(&thread, &attr, shutdown_watchdog_thread_func, NULL) != 0) {
-        log_error("Failed to start shutdown watchdog thread: %s", strerror(errno));
+    int rc = pthread_create(&thread, &attr, shutdown_watchdog_thread_func, NULL);
+    if (rc != 0) {
+        log_error("Failed to start shutdown watchdog thread: %s", strerror(rc));
     }
     pthread_attr_destroy(&attr);
 }
@@ -343,8 +391,10 @@ static void init_signals() {
  * a completely unrelated process (e.g. a shell, go2rtc, or a system daemon).
  * Killing that unrelated process would crash the container.
  *
- * Returns true  if the process is (or may be) a LightNVR instance.
- * Returns false if we can positively confirm it is NOT LightNVR (stale PID).
+ * Linux: returns true only when /proc/<pid>/comm is read successfully and
+ * equals "lightnvr"; returns false on name mismatch or if identity cannot be
+ * verified (for example, if /proc cannot be opened/read).
+ * Non-Linux: uses a permissive fallback (returns true).
  */
 static bool is_lightnvr_process(pid_t pid) {
 #ifdef __linux__
@@ -352,14 +402,15 @@ static bool is_lightnvr_process(pid_t pid) {
     snprintf(path, sizeof(path), "/proc/%d/comm", (int)pid);
     FILE *fp = fopen(path, "r");
     if (!fp) {
-        /* Cannot read comm – be conservative and assume it might be lightnvr. */
-        return true;
+        /* Cannot verify process identity; fail closed and refuse termination. */
+        return false;
     }
     char comm[32] = {0};
     bool ok = (fgets(comm, sizeof(comm), fp) != NULL);
     fclose(fp);
     if (!ok) {
-        return true;
+        /* Cannot verify process identity; fail closed and refuse termination. */
+        return false;
     }
     comm[strcspn(comm, "\n")] = '\0';
     /* The kernel truncates comm to TASK_COMM_LEN-1 (15) characters, so
@@ -383,23 +434,41 @@ static int check_and_kill_existing_instance(const char *pid_file) {
         return 0;
     }
 
-    // Read PID from file
-    char pid_buf[32] = {0};
-    if (!fgets(pid_buf, sizeof(pid_buf), fp)) {
-        fclose(fp);
-        log_warn("Invalid PID file format");
-        unlink(pid_file);  // Remove invalid PID file
+    // Read the entire bounded PID file. fgets() cannot distinguish an
+    // embedded NUL from the end of the text it returned.
+    char pid_buf[32];
+    size_t pid_len = fread(pid_buf, 1, sizeof(pid_buf) - 1, fp);
+    int extra = fgetc(fp);
+    bool invalid_pid_file = ferror(fp) || extra != EOF || pid_len == 0 ||
+                            memchr(pid_buf, '\0', pid_len) != NULL;
+    fclose(fp);
+    if (invalid_pid_file) {
+        log_warn("Invalid PID file format; retaining path until the PID lock is acquired");
         return 0;
     }
-    fclose(fp);
+    pid_buf[pid_len] = '\0';
     char *end_ptr;
+    errno = 0;
     long pid_val = strtol(pid_buf, &end_ptr, 10);
-    if (end_ptr == pid_buf || pid_val <= 0) {
-        log_warn("Invalid PID file format");
-        unlink(pid_file);  // Remove invalid PID file
+
+    // Validate conversion, trailing characters, positivity, and pid_t representability
+    while (*end_ptr == ' ' || *end_ptr == '\t' || *end_ptr == '\n' || *end_ptr == '\r' || *end_ptr == '\f' || *end_ptr == '\v') {
+        end_ptr++;
+    }
+    if (end_ptr == pid_buf || *end_ptr != '\0' || errno == ERANGE || pid_val <= 0 || (long)(pid_t)pid_val != pid_val) {
+        log_warn("Invalid PID file format; retaining path until the PID lock is acquired");
         return 0;
     }
     pid_t existing_pid = (pid_t)pid_val;
+
+    // If the PID file points to this process, treat it as stale and continue.
+    // This can happen after container restarts with PID reuse (often PID 1),
+    // and attempting termination would self-signal and break startup.
+    if (existing_pid == getpid()) {
+        log_warn("PID file references current process (PID %d); checking its lock during initialization",
+                 existing_pid);
+        return 0;
+    }
 
     // Check if process exists
     if (kill(existing_pid, 0) == 0) {
@@ -409,36 +478,85 @@ static int check_and_kill_existing_instance(const char *pid_file) {
         // (e.g. go2rtc, a shell, or a system daemon).  Killing that process would
         // crash the container, creating the restart loop described in issue #438.
         if (!is_lightnvr_process(existing_pid)) {
-            log_warn("PID %d from stale PID file is not a LightNVR process (PID reuse after container restart); removing stale PID file",
+            log_warn("PID %d from stale PID file is not a LightNVR process (PID reuse after container restart); checking PID lock during initialization",
                      existing_pid);
-            unlink(pid_file);
             return 0;
         }
 
         // Process exists, ask user if they want to kill it
         log_warn("Another instance with PID %d appears to be running", existing_pid);
 
-        // In a non-interactive environment, we can automatically kill it
+        // Automatic replacement requires a stable process handle.
         log_info("Attempting to terminate previous instance (PID: %d) with SIGTERM", existing_pid);
 
-        // Send SIGTERM to let it clean up
-        if (kill(existing_pid, SIGTERM) == 0) {
-            // Wait longer for it to terminate properly (increased from 15 to 30 seconds)
-            int timeout = 120;  // 120 seconds
-            while (timeout-- > 0 && kill(existing_pid, 0) == 0) {
-                sleep(1);
+        // Send SIGTERM to let it clean up. Prefer pidfd to avoid PID-reuse races.
+        int pidfd = open_pidfd_for_pid(existing_pid);
+        bool used_pidfd = (pidfd >= 0);
+        if (used_pidfd && !is_lightnvr_process(existing_pid)) {
+            close(pidfd);
+            log_error("Previous instance identity changed before SIGTERM");
+            return -1;
+        }
+        int term_rc = -1;
+        int term_error = 0;
+        if (used_pidfd) {
+            term_rc = send_signal_via_pidfd(pidfd, SIGTERM);
+            if (term_rc != 0) term_error = errno;
+            if (term_rc != 0 && term_error == ENOSYS) {
+                close(pidfd);
+                pidfd = -1;
+                used_pidfd = false;
+            }
+        }
+        if (!used_pidfd) {
+            log_error("Cannot safely terminate previous instance without pidfd support; stop it through the service manager before starting LightNVR again");
+            return -1;
+        }
+        bool process_already_exited = (term_rc != 0 && term_error == ESRCH);
+        if (process_already_exited) {
+            log_info("Previous instance exited before SIGTERM could be delivered; waiting for PID file lock release");
+        }
+        if (term_rc == 0 || process_already_exited) {
+            // Wait for graceful shutdown to complete before escalating to SIGKILL
+            int timeout = SHUTDOWN_WATCHDOG_TIMEOUT_SECONDS + 30;
+            bool still_running = true;
+            while (timeout-- > 0 && still_running && running) {
+                struct pollfd pfd = { .fd = pidfd, .events = POLLIN };
+                int prc = poll(&pfd, 1, 1000);
+                if (prc > 0 && (pfd.revents & (POLLIN | POLLHUP))) {
+                    // pidfd became readable: the original process exited.
+                    still_running = false;
+                } else if (prc == 0) {
+                    still_running = true; // 1s tick elapsed
+                } else {
+                    // On poll failure, fall back to a process-state check.
+                    still_running = is_process_alive_or_non_zombie(existing_pid);
+                    sleep(1);
+                }
+            }
+
+            if (!running) {
+                if (pidfd >= 0) {
+                    close(pidfd);
+                }
+                return -1;
             }
 
             // If still running, force kill
-            if (timeout <= 0 && kill(existing_pid, 0) == 0) {
+            if (timeout <= 0 && still_running && running &&
+                is_lightnvr_process(existing_pid)) {
                 log_warn("Process didn't terminate gracefully within timeout, using SIGKILL");
-                kill(existing_pid, SIGKILL);
+                (void)send_signal_via_pidfd(pidfd, SIGKILL);
                 sleep(1);  // Give it a moment
+            }
+
+            if (pidfd >= 0) {
+                close(pidfd);
             }
 
             // Wait for PID file to be released
             timeout = 5;  // 5 seconds
-            while (timeout-- > 0) {
+            while (timeout-- > 0 && running) {
                 // Check if PID file still exists and is locked
                 int test_fd = open(pid_file, O_RDWR);
                 if (test_fd < 0) {
@@ -451,10 +569,12 @@ static int check_and_kill_existing_instance(const char *pid_file) {
                 } else {
                     // Try to lock the file
                     if (lockf(test_fd, F_TLOCK, 0) == 0) {
-                        // We got the lock, which means the previous process released it
+                        // We got the lock, which means the previous process released it.
+                        // Do not unlink here: closing test_fd releases the advisory lock,
+                        // and unlinking after that can race with another starter that has
+                        // already re-locked/recreated the PID file.
                         close(test_fd);
                         log_info("Previous instance terminated and PID file lock released");
-                        unlink(pid_file);  // Remove the old PID file
                         return 0;
                     }
                     close(test_fd);
@@ -462,24 +582,31 @@ static int check_and_kill_existing_instance(const char *pid_file) {
                 sleep(1);
             }
 
-            // If we get here, the PID file still exists and is locked, or some other issue
-            log_warn("Previous instance may have terminated but PID file is still locked or inaccessible");
-            // Try to remove it anyway
-            if (unlink(pid_file) == 0) {
-                log_info("Removed potentially stale PID file");
-                return 0;
-            } else {
-                log_error("Failed to remove PID file: %s", strerror(errno));
+            if (!running) {
                 return -1;
             }
+
+            // If we get here, the PID file still exists and we could not acquire its lock.
+            // Do not unlink it: removing a still-locked PID file can bypass the live
+            // instance lock (different inode), allowing concurrent instances.
+            log_error("Previous instance did not release PID file lock within timeout; refusing to remove PID file");
+            return -1;
         } else {
-            log_error("Failed to terminate previous instance: %s", strerror(errno));
+            int signal_error = errno;
+            if (used_pidfd) {
+                close(pidfd);
+            }
+            log_error("Failed to terminate previous instance: %s", strerror(signal_error));
             return -1;
         }
+    } else if (errno == ESRCH) {
+        // Preserve the path so write_pid_file can lock and overwrite this inode.
+        log_warn("Stale PID file; checking its lock during initialization");
     } else {
-        // Process doesn't exist, remove stale PID file
-        log_warn("Removing stale PID file");
-        unlink(pid_file);
+        // Process may still exist but cannot be signalled (e.g. EPERM), or another error occurred.
+        // Do not remove PID file in this case, to avoid allowing a duplicate instance to start.
+        log_error("Unable to verify existing instance for PID %ld: %s", (long)existing_pid, strerror(errno));
+        return -1;
     }
 
     return 0;
@@ -496,9 +623,6 @@ static int daemonize(const char *pid_file) {
 
     // We're now in the child process, set daemon_mode flag
     daemon_mode = true;
-
-    // Make sure the running flag is set to true
-    running = true;
 
     // Return locked PID fd
     return fd;
@@ -570,14 +694,16 @@ bool is_restart_requested(void) {
 }
 
 int main(int argc, char *argv[]) {
+    int exit_code = EXIT_FAILURE;
     int pid_fd = -1;
 
     // Disable Transparent Huge Pages (THP) for this process.
     // The host kernel default of THP=always causes the kernel to promote 4 kB
     // anonymous pages to 2 MB huge pages, which dramatically inflates RSS for
     // processes like lightnvr that have many small, scattered allocations.
-    // PR_SET_THP_DISABLE must be set per-process and cannot be inherited, so
-    // we do it as the very first thing in main().
+    // PR_SET_THP_DISABLE is process-scoped and may already be inherited across
+    // fork()/execve(); we set it here at startup to ensure the desired state
+    // for this process regardless of what was inherited.
     if (prctl(PR_SET_THP_DISABLE, 1, 0, 0, 0) != 0) {
         // Non-fatal – older kernels (< 3.15) don't support this.
         fprintf(stderr, "Note: prctl(PR_SET_THP_DISABLE) not supported on this kernel\n");
@@ -663,13 +789,14 @@ int main(int argc, char *argv[]) {
         }
     }
 
-    // Set log level from configuration
-    fprintf(stderr, "Setting log level from config: %d\n", config.log_level);
-    set_log_level(config.log_level);
+    // CLI verbosity affects this process without changing the saved config.
+    log_level_t effective_log_level = verbose_mode ? LOG_LEVEL_DEBUG : config.log_level;
+    set_log_level(effective_log_level);
 
-    // Log configured log level as informational startup context
+    // Log configured/effective log level as informational startup context
     // (severity should match message semantics)
-    log_info("Log level set to %d (%s)", config.log_level, get_log_level_string(config.log_level));
+    log_info("Log level set to %d (%s)", effective_log_level,
+             get_log_level_string(effective_log_level));
 
     // Enable syslog if configured
     if (config.syslog_enabled) {
@@ -682,7 +809,10 @@ int main(int argc, char *argv[]) {
     }
 
     // Copy to global config
-    config_copy(&g_config, &config);
+    if (!config_copy(&g_config, &config)) {
+        log_error("Failed to copy startup configuration");
+        return EXIT_FAILURE;
+    }
 
     if (generate_go2rtc_config_only) {
 #ifdef USE_GO2RTC
@@ -704,7 +834,13 @@ int main(int argc, char *argv[]) {
                 if (load_stream_configs(&config) < 0) {
                     log_warn("Failed to load stream configurations while generating go2rtc config");
                 }
-                config_copy(&g_config, &config);
+                if (!config_copy(&g_config, &config)) {
+                    log_error("Failed to copy stream configuration for go2rtc generation");
+                    shutdown_database();
+                    lightnvr_sentry_shutdown();
+                    curl_cleanup_global();
+                    return EXIT_FAILURE;
+                }
             } else {
                 log_warn("Failed to initialize database while generating go2rtc config; DB-backed overrides unavailable");
             }
@@ -764,6 +900,13 @@ int main(int argc, char *argv[]) {
         }
     }
 
+    // Initialize libcurl globally (MUST be done once at startup, before any threads)
+    if (curl_init_global() != 0) {
+        log_error("Failed to initialize libcurl globally");
+        return EXIT_FAILURE;
+    }
+    log_info("libcurl initialized globally");
+
     // Must start after daemonize(): daemonize() calls fork(), and fork()
     // only duplicates the calling thread -- a thread started earlier would
     // simply not exist in the daemonized child process.
@@ -776,21 +919,15 @@ int main(int argc, char *argv[]) {
     } else {
         log_info("Native mode detected - restart will use execv()");
     }
-
-    // Initialize libcurl globally (MUST be done once at startup, before any threads)
-    if (curl_init_global() != 0) {
-        log_error("Failed to initialize libcurl globally");
-        return EXIT_FAILURE;
-    }
-    log_info("libcurl initialized globally");
     lightnvr_sentry_init();
 
     // Startup safety: if the recordings volume is critically low on free space,
     // reclaim before touching the database. A 100%-full disk both corrupts the
     // DB (truncated writes) and prevents the restore-from-backup recovery inside
     // init_database from writing, which is exactly what turns a full disk into an
-    // unrecoverable crash loop. g_config is not populated yet here, so pass the
-    // freshly loaded config.
+    // unrecoverable crash loop. g_config has already been copied, but DB-backed
+    // stream/runtime configuration is not loaded yet here, so pass the freshly
+    // loaded config.
     storage_startup_reclaim_if_full(config.storage_path, &config);
 
     // Initialize database
@@ -825,7 +962,10 @@ int main(int argc, char *argv[]) {
     }
 
     // Copy configuration to global config
-    config_copy(&g_config, &config);
+    if (!config_copy(&g_config, &config)) {
+        log_error("Failed to copy database-backed configuration");
+        goto cleanup;
+    }
 
     // Register the legacy recording root as a stable storage target and attach
     // existing rows by relative key. This is metadata-only; no footage moves.
@@ -884,8 +1024,14 @@ int main(int argc, char *argv[]) {
         evidence_config.storage_path = config.storage_path;
         if (db_get_system_setting("observation_global_queue_bytes", queue_bytes,
                                   sizeof(queue_bytes)) == 0 && queue_bytes[0]) {
-            long long value = strtoll(queue_bytes, NULL, 10);
-            if (value > 0) evidence_config.global_max_bytes = value;
+            char *endptr = NULL;
+            errno = 0;
+            long long value = strtoll(queue_bytes, &endptr, 10);
+            if (endptr == queue_bytes || *endptr != '\0' || errno == ERANGE || value <= 0) {
+                log_warn("Invalid observation_global_queue_bytes value '%s'; using default", queue_bytes);
+            } else {
+                evidence_config.global_max_bytes = value;
+            }
         }
         if (observation_evidence_init(&evidence_config) != 0) {
             log_error("Failed to initialize observation evidence; evidence admission disabled");
@@ -1141,7 +1287,7 @@ int main(int argc, char *argv[]) {
         .bind_ip = config.web_bind_ip,
         .web_root = config.web_root,
         .auth_enabled = config.web_auth_enabled,
-        .cors_enabled = true,
+        .cors_enabled = false,
         .ssl_enabled = config.web_ssl_enabled,
         .max_connections = 100,
         .connection_timeout = 30,
@@ -1151,8 +1297,8 @@ int main(int argc, char *argv[]) {
     safe_strcpy(server_config.cert_path, config.web_ssl_cert_path, sizeof(server_config.cert_path), 0);
     safe_strcpy(server_config.key_path, config.web_ssl_key_path, sizeof(server_config.key_path), 0);
 
-    // Set CORS allowed origins, methods, and headers
-    safe_strcpy(server_config.allowed_origins, "*", sizeof(server_config.allowed_origins), 0);
+    // Set CORS defaults: disabled unless explicitly enabled/configured elsewhere.
+    safe_strcpy(server_config.allowed_origins, "", sizeof(server_config.allowed_origins), 0);
     safe_strcpy(server_config.allowed_methods, "GET, POST, PUT, DELETE, OPTIONS", sizeof(server_config.allowed_methods), 0);
     safe_strcpy(server_config.allowed_headers, "Content-Type, Authorization", sizeof(server_config.allowed_headers), 0);
 
@@ -1232,7 +1378,19 @@ int main(int argc, char *argv[]) {
     // Start detection-based streams after the web server is listening so the UI
     // can come up promptly and show stream-starting placeholders while cameras
     // are still connecting.
+    if (!atomic_load(&running) || atomic_load(&restart_requested)) {
+        log_info("Shutdown/restart requested before detection stream startup; aborting startup loop");
+        exit_code = EXIT_SUCCESS;
+        goto cleanup;
+    }
+
     for (int i = 0; i < g_config.max_streams; i++) {
+        if (!atomic_load(&running) || atomic_load(&restart_requested)) {
+            log_info("Shutdown/restart requested during detection stream startup; aborting remaining stream startup");
+            exit_code = EXIT_SUCCESS;
+            goto cleanup;
+        }
+
         if (config.streams[i].name[0] != '\0' && config.streams[i].enabled &&
             config.streams[i].detection_based_recording &&
             is_detection_recording_scheduled(&config.streams[i])) {
@@ -1260,7 +1418,14 @@ int main(int argc, char *argv[]) {
                 const char *models_dir = config.models_path[0] != '\0'
                                              ? config.models_path
                                              : "/etc/lightnvr/models";
-                snprintf(model_path, sizeof(model_path), "%s/%s", models_dir, config.streams[i].detection_model);
+                int model_path_len = snprintf(model_path, sizeof(model_path), "%s/%s", models_dir,
+                                              config.streams[i].detection_model);
+                if (model_path_len < 0 || (size_t)model_path_len >= sizeof(model_path)) {
+                    log_error("Detection model path too long for stream %s (models_dir='%s', model='%s'); "
+                              "skipping detection startup for this stream",
+                              config.streams[i].name, models_dir, config.streams[i].detection_model);
+                    continue;
+                }
 
                 // Check if file exists
                 FILE *model_file = fopen(model_path, "r");
@@ -1322,8 +1487,9 @@ int main(int argc, char *argv[]) {
             }
 
             // Now directly start the unified detection thread
-            // If continuous recording is also enabled, run detection in annotation-only mode
-            bool annotation_only = config.streams[i].record;
+            // Use ACTIVE continuous-recording state (not config intent) for annotation-only mode
+            bool annotation_only = config.streams[i].record &&
+                get_recording_state(config.streams[i].name) == 1;
             log_info("Directly starting unified detection thread for stream %s with model %s (annotation_only=%s)",
                     config.streams[i].name, model_path, annotation_only ? "true" : "false");
 
@@ -1446,9 +1612,13 @@ int main(int argc, char *argv[]) {
     // Now that we're in the main thread (not signal handler), we can safely
     // call initiate_shutdown() which uses mutexes and logging
     initiate_shutdown();
+    exit_code = EXIT_SUCCESS;
 
     // Cleanup
 cleanup:
+    // Ensure every path entering shared teardown (including startup-failure
+    // jumps) marks shutdown as started so watchdog/deadline logic is armed.
+    running = false;
     log_info("Starting cleanup process...");
 
     // Every path into this label is a restart/shutdown. signal_handler() and
@@ -1463,14 +1633,14 @@ cleanup:
 
     // Stop request producers before any state they can inspect is dismantled.
     // Keeping this at the shared cleanup label also covers partial startup.
+    log_info("Stopping health check system...");
+    cleanup_health_check_system();
     log_info("Stopping web server to prevent requests during shutdown...");
     if (http_server) {
         http_server_stop(http_server);
         http_server_destroy(http_server);
         http_server = NULL;
     }
-    log_info("Stopping health check system...");
-    cleanup_health_check_system();
 
     // Block most signals during cleanup to prevent interruptions
     // But keep SIGUSR1, SIGALRM, and SIGKILL unblocked for emergency shutdown
@@ -1481,6 +1651,15 @@ cleanup:
     sigdelset(&block_mask, SIGKILL);   // SIGKILL can't be blocked anyway
     pthread_sigmask(SIG_BLOCK, &block_mask, &old_mask);
 
+    // Capture the original PID before fork so the child never mistakes itself
+    // for its parent if the parent exits before the child is scheduled.
+    pid_t expected_parent_pid = getpid();
+    // Open a stable handle before fork so the child can enforce the deadline
+    // without signaling a potentially reused numeric PID.
+    int watchdog_parent_pidfd = open_pidfd_for_pid(expected_parent_pid);
+    // Query descriptor limits before forking from a multithreaded process.
+    long watchdog_max_fd = sysconf(_SC_OPEN_MAX);
+    if (watchdog_max_fd < 0) watchdog_max_fd = 1024;
     // Set up a watchdog timer to force exit if cleanup takes too long
     pid_t cleanup_pid = fork();
 
@@ -1489,10 +1668,31 @@ cleanup:
 
         // CRITICAL FIX: Create a new process group immediately so we won't be killed
         // by the parent's kill(0, SIGKILL) which kills all processes in the same group
-        if (setpgid(0, 0) != 0) {
-            // If setpgid fails, log but continue - we'll try our best
-            // Note: can't use log_error here safely, use stderr
-            fprintf(stderr, "Watchdog: Failed to create new process group: %s\n", strerror(errno));
+        // Post-fork child from a multithreaded parent: keep this path free of
+        // stdio and logger calls. Continue best-effort if setpgid fails.
+        (void)setpgid(0, 0);
+
+        // Drop inherited descriptors so watchdog does not keep parent resources
+        // (recording files, sockets, DB handles, etc.) alive during its timeout wait.
+        // Prefer close_range to avoid O(RLIMIT_NOFILE) close syscalls on large limits.
+        int close_range_failed = 1;
+#ifdef SYS_close_range
+        if (watchdog_parent_pidfd >= 3) {
+            bool lower_closed = watchdog_parent_pidfd == 3 ||
+                syscall(SYS_close_range, 3u,
+                        (unsigned int)watchdog_parent_pidfd - 1u, 0u) == 0;
+            bool upper_closed = syscall(SYS_close_range,
+                (unsigned int)watchdog_parent_pidfd + 1u, ~0u, 0u) == 0;
+            close_range_failed = !(lower_closed && upper_closed);
+        } else {
+            close_range_failed = syscall(SYS_close_range, 3u, ~0u, 0u) != 0;
+        }
+#endif
+        if (close_range_failed) {
+            // Fallback for older kernels or any close_range failure.
+            for (long fd = 3; fd < watchdog_max_fd; ++fd) {
+                if (fd != watchdog_parent_pidfd) (void)close(fd);
+            }
         }
 
         // Reset signal handlers to default to avoid inheriting any problematic dispositions
@@ -1503,83 +1703,97 @@ cleanup:
         sigaction(SIGINT, &sa_default, NULL);
         sigaction(SIGALRM, &sa_default, NULL);
         sigaction(SIGUSR1, &sa_default, NULL);
+        sigaction(SIGHUP, &sa_default, NULL);
 
-        // Unblock all signals in the child so it can log properly
+        // Unblock all signals in the child
         sigset_t empty_mask;
         sigemptyset(&empty_mask);
-        pthread_sigmask(SIG_SETMASK, &empty_mask, NULL);
+        sigprocmask(SIG_SETMASK, &empty_mask, NULL);
 
-        // Save the parent PID before it gets killed
-        pid_t parent_pid = getppid();
+        // Use parent PID captured before fork to avoid child-side getppid() race.
+        pid_t parent_pid = expected_parent_pid;
 
         // Allow the same final-backup deadline as the thread watchdog.
         // Large databases can take several minutes to copy and verify.
-        sleep(SHUTDOWN_WATCHDOG_TIMEOUT_SECONDS);
-        log_error("Cleanup process phase 1 timed out after %d seconds", SHUTDOWN_WATCHDOG_TIMEOUT_SECONDS);
-        kill(parent_pid, SIGUSR1);  // Send USR1 to parent to trigger emergency cleanup
+        struct timespec watchdog_deadline;
+        if (clock_gettime(CLOCK_MONOTONIC, &watchdog_deadline) == 0) {
+            watchdog_deadline.tv_sec += SHUTDOWN_WATCHDOG_TIMEOUT_SECONDS;
+            int sleep_result;
+            do {
+                sleep_result = clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME,
+                                               &watchdog_deadline, NULL);
+            } while (sleep_result == EINTR);
+            // An unexpected clock error falls through to the parent-liveness
+            // check so the watchdog remains fail-safe.
+        } else {
+            // Fallback if monotonic clock is unavailable.
+            unsigned int remaining = SHUTDOWN_WATCHDOG_TIMEOUT_SECONDS;
+            while (remaining > 0) {
+                remaining = sleep(remaining);
+            }
+        }
+        // The pidfd remains bound to the original parent even if it exits and
+        // its numeric PID is reused. The thread watchdog remains the fallback
+        // on kernels without pidfd support.
+        if (watchdog_parent_pidfd >= 0) {
+            (void)send_signal_via_pidfd(watchdog_parent_pidfd, SIGKILL);
+            (void)close(watchdog_parent_pidfd);
+        }
 
-        // Wait a bit longer for emergency cleanup before giving up entirely
-        sleep(15);
-        log_error("Cleanup process phase 2 timed out after 15 more seconds, forcing exit");
-        kill(parent_pid, SIGKILL);  // Force kill the parent process
-
-        // If restart was requested, handle it here since the parent was killed
+        // Recover a requested restart if the parent died during cleanup.
         if (restart_requested) {
             if (container_mode) {
                 // In container mode, just exit cleanly
-                log_info("Restart requested in container mode after forced cleanup - exiting for orchestrator restart");
-                exit(EXIT_SUCCESS);
+                _exit(EXIT_SUCCESS);
             } else if (saved_argv != NULL) {
-                log_info("Restart was requested, re-executing LightNVR after forced cleanup...");
-
                 // Give the system a moment to release resources
                 // The parent is now dead, wait for it to fully exit
-                usleep(2000000);  // 2 seconds
-
-                // Wait for the parent process to fully terminate
-                // The parent PID may have been reused, so check if it's still the same process
-                // by waiting a bit more to ensure resources are released
-                for (int i = 0; i < 10; i++) {
-                    if (kill(parent_pid, 0) != 0) {
-                        // Parent is gone
-                        break;
-                    }
-                    usleep(500000);  // 500ms
+                struct timespec initial_delay = {2, 0};  // 2 seconds
+                while (nanosleep(&initial_delay, &initial_delay) == -1 && errno == EINTR) {
+                    // Retry with remaining time if interrupted.
                 }
 
-                // Get the executable path
-                char exe_path[MAX_PATH_LENGTH];
-                ssize_t len = readlink("/proc/self/exe", exe_path, sizeof(exe_path) - 1);
-                if (len > 0) {
-                    exe_path[len] = '\0';
+                // Wait for the parent to terminate before re-exec. Do not
+                // probe a numeric PID after this child has been reparented.
+                bool parent_exited = (getppid() != parent_pid);
+                for (int i = 0; i < 10 && !parent_exited; i++) {
+                    if (getppid() != parent_pid) {
+                        // Parent is gone
+                        parent_exited = true;
+                        break;
+                    }
+                    struct timespec poll_delay = {0, 500000000L};  // 500ms
+                    while (nanosleep(&poll_delay, &poll_delay) == -1 && errno == EINTR) {
+                        // Retry with remaining time if interrupted.
+                    }
+                }
 
-                    log_info("Executing: %s", exe_path);
-
-                    // Re-exec the program with the same arguments
-                    execv(exe_path, saved_argv);
-
-                    // If execv returns, it failed
-                    log_error("Failed to restart after forced cleanup: %s", strerror(errno));
-                } else {
-                    log_error("Failed to get executable path for restart: %s", strerror(errno));
+                if (parent_exited) {
+                    // Re-exec using /proc/self/exe directly to avoid failures
+                    // when readlink("/proc/self/exe") yields a " (deleted)" suffix.
+                    execv("/proc/self/exe", saved_argv);
                 }
             }
         }
 
-        exit(EXIT_FAILURE);
-    } else if (cleanup_pid > 0) {
-        // Parent process - continue with cleanup
+        _exit(EXIT_FAILURE);
+    } else {
+        // Parent process continues cleanup, with or without a watchdog.
+        if (watchdog_parent_pidfd >= 0) close(watchdog_parent_pidfd);
+        if (cleanup_pid < 0) {
+            log_error("Failed to create watchdog process for cleanup timeout");
+        }
 
-        // Set up a handler for USR1 to perform emergency cleanup
+        // Set up a handler for USR1 to interrupt blocking syscalls/probes.
+        // Note: alarm_handler is intentionally a no-op; no cleanup is done
+        // from signal context.
         struct sigaction sa_usr1;
         memset(&sa_usr1, 0, sizeof(sa_usr1));
-        sa_usr1.sa_handler = alarm_handler;  // Reuse the alarm handler for USR1
+        sa_usr1.sa_handler = alarm_handler;  // Reuse no-op handler for USR1
         sigaction(SIGUSR1, &sa_usr1, NULL);
 
-        // Probe collection may block in a kernel filesystem call, so stop and
-        // join host-health workers only after the cleanup watchdog is active.
-        // The evaluator is stopped next while persistence is still available;
-        // general telemetry follows, exactly once.
+        // Stop and join host-health workers while persistence is available.
+        // If the watchdog fork failed, this still completes the same teardown.
         log_info("Shutting down host health and telemetry...");
         system_health_shutdown();
         system_health_evaluator_service_shutdown(true);
@@ -1604,8 +1818,7 @@ cleanup:
         log_info("Stopping all detection stream readers...");
         for (int i = 0; i < g_config.max_streams; i++) {
             if (config.streams[i].name[0] != '\0' &&
-                config.streams[i].detection_based_recording &&
-                config.streams[i].detection_model[0] != '\0') {
+                config.streams[i].detection_based_recording) {
 
                 log_info("Stopping detection stream reader for: %s", config.streams[i].name);
                 stop_detection_stream_reader(config.streams[i].name);
@@ -1623,14 +1836,18 @@ cleanup:
         // Wait for detection stream readers to stop
         usleep(500000);  // 500ms
 
-        // Stop all streams to ensure clean shutdown
-        for (int i = 0; i < g_config.max_streams; i++) {
-            if (config.streams[i].name[0] != '\0') {
-                stream_handle_t stream = get_stream_by_name(config.streams[i].name);
-                if (stream) {
-                    log_info("Stopping stream: %s", config.streams[i].name);
-                    stop_stream(stream);
+        // Stop all streams to ensure clean shutdown.
+        // Enumerate currently registered runtime streams (not startup config),
+        // so streams added/renamed at runtime are also stopped.
+        int stream_capacity = get_stream_capacity();
+        for (int i = 0; i < stream_capacity; i++) {
+            stream_handle_t stream = get_stream_by_index(i);
+            if (stream) {
+                stream_config_t runtime_config = {0};
+                if (get_stream_config(stream, &runtime_config) == 0) {
+                    log_info("Stopping stream: %s", runtime_config.name);
                 }
+                stop_stream(stream);
             }
         }
 
@@ -1702,9 +1919,9 @@ cleanup:
         // Shutdown detection resources with timeout protection
         log_info("Cleaning up detection resources...");
 
-        // Note: We no longer set a short alarm here because it would cancel the
-        // 20-second safety alarm from the signal handler. If cleanup_detection_resources()
-        // hangs, the safety alarm will still fire.
+        // Do not use SIGALRM here: signal_handler() no longer arms a safety alarm,
+        // and alarm_handler() ignores SIGALRM. Hang protection for shutdown now
+        // comes from the shutdown watchdog thread and its configured deadline.
         cleanup_detection_resources();
 
         /* INT_01 shutdown (reverse of startup): relay (L5) stops before the
@@ -1752,16 +1969,9 @@ cleanup:
         log_info("Shutting down recording sync thread...");
         stop_recording_sync_thread();
 
-        // Add a memory barrier before database shutdown to ensure all previous operations are complete
-        __sync_synchronize();
-
         // Request producers are stopped: persist pending audit summaries
         // before the final database backup and close.
         audit_log_shutdown_summaries();
-
-        // Ensure all database operations are complete before cleanup
-        log_info("Ensuring all database operations are complete...");
-        __sync_synchronize();
 
         // Free schema cache first to ensure all schema-related statements are finalized
         log_info("Freeing schema cache...");
@@ -1826,115 +2036,11 @@ cleanup:
         lightnvr_sentry_shutdown();
         curl_cleanup_global();
 
-        // Kill the watchdog timer since we completed successfully
-        kill(cleanup_pid, SIGKILL);
-        waitpid(cleanup_pid, NULL, 0);
-
-        // Restore signal mask
-        pthread_sigmask(SIG_SETMASK, &old_mask, NULL);
-    } else {
-        // Fork failed
-        log_error("Failed to create watchdog process for cleanup timeout");
-
-        log_info("Shutting down host health and telemetry...");
-        system_health_shutdown();
-        system_health_evaluator_service_shutdown(true);
-        metrics_shutdown();
-        player_telemetry_shutdown();
-
-        // Note: Health check system and web server were already stopped before the fork attempt
-        // to prevent serving requests during shutdown
-
-        // Stop all streams first
-        for (int i = 0; i < g_config.max_streams; i++) {
-            if (config.streams[i].name[0] != '\0') {
-                stream_handle_t stream = get_stream_by_name(config.streams[i].name);
-                if (stream) {
-                    stop_stream(stream);
-                }
-            }
+        // Kill/reap watchdog only when it was created successfully.
+        if (cleanup_pid > 0) {
+            kill(cleanup_pid, SIGKILL);
+            waitpid(cleanup_pid, NULL, 0);
         }
-
-        // Brief wait before cleanup
-        usleep(200000);  // 200ms (reduced from 1000ms)
-
-        // Close all MP4 writers first
-        close_all_mp4_writers();
-
-        // Then clean up backends in the correct order
-        shutdown_detection_stream_system();
-        cleanup_mp4_recording_backend();
-        cleanup_hls_streaming_backend();
-        cleanup_transcoding_backend();
-
-        /* INT_01 shutdown (reverse of startup): relay (L5) first. */
-        observation_relay_stop();
-        observation_evidence_shutdown(OBS_EVIDENCE_DEFAULT_DRAIN_MS);  /* then L3 */
-
-        event_bus_shutdown(true);
-        mqtt_event_adapter_unregister();
-        event_identity_shutdown();
-
-        mqtt_delivery_worker_shutdown();
-
-        // Cleanup MQTT client
-        mqtt_cleanup();
-
-        // Health check system already stopped early
-
-        // Cleanup batch delete progress tracking
-        batch_delete_progress_cleanup();
-
-        shutdown_stream_manager();
-        shutdown_stream_state_adapter();
-        shutdown_stream_state_manager();
-        shutdown_storage_manager();
-
-        // Request producers are stopped: persist pending audit summaries
-        // before the final database backup and close.
-        audit_log_shutdown_summaries();
-
-        // Ensure all database operations are complete before cleanup
-        log_info("Ensuring all database operations are complete...");
-        __sync_synchronize();
-
-        // Free schema cache first
-        log_info("Freeing schema cache...");
-        free_schema_cache();
-
-        // Add a small delay
-        usleep(100000);  // 100ms
-
-        // Same bounded join as the watchdog path above: never close the
-        // handle or take the final backup while a scheduled copy is in flight.
-        if (db_scheduled_backup_in_flight()) {
-            log_info("Waiting up to %d s for the in-flight scheduled database backup to abort...",
-                     DB_SCHEDULED_BACKUP_JOIN_TIMEOUT_MS / 1000);
-            if (!db_scheduled_backup_wait_idle(DB_SCHEDULED_BACKUP_JOIN_TIMEOUT_MS)) {
-                log_warn("Scheduled database backup worker did not stop within %d s, continuing shutdown",
-                         DB_SCHEDULED_BACKUP_JOIN_TIMEOUT_MS / 1000);
-            }
-        }
-
-        // Shutdown database
-        log_info("Shutting down database...");
-        shutdown_database();
-
-        // Add another small delay after database shutdown
-        usleep(100000);  // 100ms
-
-        // Final SQLite memory cleanup
-        log_info("Performing final SQLite memory cleanup...");
-        sqlite3_release_memory(INT_MAX);
-        sqlite3_shutdown();
-
-        // Clean up the shutdown coordinator
-        shutdown_coordinator_cleanup();
-
-        // Clean up libcurl globally (after all curl-using services are shut down)
-        log_info("Cleaning up libcurl globally...");
-        lightnvr_sentry_shutdown();
-        curl_cleanup_global();
 
         // Restore signal mask
         pthread_sigmask(SIG_SETMASK, &old_mask, NULL);
@@ -1948,15 +2054,15 @@ cleanup:
     // Check if restart was requested
     if (restart_requested) {
         if (container_mode) {
-            // In container mode, just exit cleanly with success code
-            // The container orchestrator (Docker/Kubernetes) will restart the container
-            log_info("Restart requested in container mode - exiting cleanly for orchestrator restart");
+            // In container mode, exit with a dedicated non-zero code so both
+            // always-restart and on-failure restart policies can restart us.
+            const int RESTART_EXIT_CODE = 75;
+            log_info("Restart requested in container mode - exiting with restart code for orchestrator restart");
             shutdown_logger();
 
-            // Exit with code 0 so the container orchestrator restarts us
-            // Note: In Kubernetes, the pod will be restarted by the deployment controller
-            // In Docker with --restart policy, Docker will restart the container
-            return EXIT_SUCCESS;
+            // Exit non-zero to reliably trigger restart under failure-based policies.
+            // (Docker: on-failure, Kubernetes: OnFailure)
+            return RESTART_EXIT_CODE;
         } else if (saved_argv != NULL) {
             // In native mode, use execv to restart the process
             log_info("Restart requested in native mode, re-executing LightNVR...");
@@ -1964,23 +2070,29 @@ cleanup:
             // Shutdown logging before re-exec
             shutdown_logger();
 
-            // Get the executable path
-            char exe_path[MAX_PATH_LENGTH];
-            ssize_t len = readlink("/proc/self/exe", exe_path, sizeof(exe_path) - 1);
-            if (len > 0) {
-                exe_path[len] = '\0';
+            // Give the system a moment to release resources
+            usleep(500000);  // 500ms
 
-                // Give the system a moment to release resources
-                usleep(500000);  // 500ms
-
-                // Re-exec the program with the same arguments
-                execv(exe_path, saved_argv);
-
-                // If execv returns, it failed
-                fprintf(stderr, "Failed to restart: %s\n", strerror(errno));
-            } else {
-                fprintf(stderr, "Failed to get executable path for restart: %s\n", strerror(errno));
+            // Ensure termination signals are unblocked before exec; signal
+            // masks are inherited across exec and must not carry a blocked
+            // shutdown mask into the restarted process.
+            sigset_t restart_unblock_set;
+            if (sigemptyset(&restart_unblock_set) == 0) {
+                sigaddset(&restart_unblock_set, SIGINT);
+                sigaddset(&restart_unblock_set, SIGTERM);
+                sigaddset(&restart_unblock_set, SIGHUP);
+                if (pthread_sigmask(SIG_UNBLOCK, &restart_unblock_set, NULL) != 0) {
+                    fprintf(stderr, "Warning: failed to unblock restart signals before exec\n");
+                }
             }
+
+            // Re-exec the currently running image directly via procfs. This
+            // avoids readlink("/proc/self/exe") paths that may end with
+            // " (deleted)" after in-place upgrades.
+            execv("/proc/self/exe", saved_argv);
+
+            // If execv returns, it failed
+            fprintf(stderr, "Failed to restart: %s\n", strerror(errno));
 
             // If we get here, restart failed
             return EXIT_FAILURE;
@@ -1990,7 +2102,7 @@ cleanup:
     // Shutdown logging
     shutdown_logger();
 
-    return EXIT_SUCCESS;
+    return exit_code;
 }
 
 /**
@@ -2027,6 +2139,10 @@ static void check_and_ensure_services(void) {
     // by the maintenance loop. get_streaming_config() returns a borrowed pointer
     // to an internal static snapshot, so there is nothing to free here.
     const config_t *current_config = get_streaming_config();
+    if (!current_config || !current_config->streams) {
+        log_warn("Skipping periodic service check: streaming configuration unavailable");
+        return;
+    }
 
     log_info("Running periodic service check (%d max streams)", g_config.max_streams);
 
@@ -2082,6 +2198,15 @@ static void check_and_ensure_services(void) {
                                  "after previous recording start (%d started so far)",
                                  current_config->streams[i].name, recordings_started);
                         sleep(3);
+
+                        // A shutdown/restart can be requested during the stagger wait.
+                        // Recheck immediately before starting another recording.
+                        if (!atomic_load(&running) || atomic_load(&restart_requested) ||
+                            is_background_abort_requested()) {
+                            log_info("Abort requested during stagger wait; ending service check before stream: %s",
+                                     current_config->streams[i].name);
+                            return;
+                        }
                     }
 
                     // Recording is not active, start it
@@ -2115,12 +2240,34 @@ static void check_and_ensure_services(void) {
             current_config->streams[i].enabled &&
             current_config->streams[i].detection_based_recording &&
             is_detection_recording_scheduled(&current_config->streams[i])) {
-            // If continuous recording is also enabled, run detection in annotation-only mode
-            bool annotation_only = current_config->streams[i].record;
+            // Suppress detection recording only while continuous recording is active.
+            bool annotation_only =
+                current_config->streams[i].record &&
+                get_recording_state(current_config->streams[i].name) == 1;
             log_info("Ensuring detection-based recording is active for stream: %s (annotation_only=%s)",
                      current_config->streams[i].name, annotation_only ? "true" : "false");
+            char resolved_detection_model[MAX_PATH_LENGTH];
+            const char *detection_model_path = current_config->streams[i].detection_model;
+            if (detection_model_path[0] != '\0' &&
+                detection_model_path[0] != '/' &&
+                strcmp(detection_model_path, "motion") != 0 &&
+                strcmp(detection_model_path, "onvif") != 0 &&
+                strcmp(detection_model_path, "api-detection") != 0 &&
+                strncmp(detection_model_path, "http://", 7) != 0 &&
+                strncmp(detection_model_path, "https://", 8) != 0) {
+                const char *base_models_path =
+                    (current_config->models_path[0] != '\0') ? current_config->models_path : "/etc/lightnvr/models";
+                int n = snprintf(resolved_detection_model, sizeof(resolved_detection_model),
+                                 "%s/%s", base_models_path, detection_model_path);
+                if (n < 0 || (size_t)n >= sizeof(resolved_detection_model)) {
+                    log_warn("Detection model path too long for stream: %s",
+                             current_config->streams[i].name);
+                    continue;
+                }
+                detection_model_path = resolved_detection_model;
+            }
             if (start_unified_detection_thread(current_config->streams[i].name,
-                                              current_config->streams[i].detection_model,
+                                              detection_model_path,
                                               current_config->streams[i].detection_threshold,
                                               current_config->streams[i].pre_detection_buffer,
                                               current_config->streams[i].post_detection_buffer,

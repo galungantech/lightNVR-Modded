@@ -12,13 +12,14 @@ static unsigned inspected_files, swaps;
 static int swap_kind;
 static bool fixture_error, active;
 static struct stat old_identity, newer_identity;
-static unsigned seen_mask, candidate_stats, candidate_opens, fault_hits, pins_at_swap;
+static unsigned seen_mask, candidate_stats, candidate_opens, fault_hits, pins_at_swap, max_pins;
 static int owned_fds[256], owned_roles[256], owned_count, private_fd;
 static DIR *held_directory;
 static bool repeat_name, repeated_name, repeat_ready;
 static struct dirent repeat_entry;
-static int fail_open_after, fail_stat_after, move_error;
-static bool fail_realloc, fail_strdup, fail_read, fail_delete, restore_collision, change_after_move;
+static int fail_open_after, fail_stat_after, fail_realloc_after, fail_strdup_after, move_error;
+static unsigned realloc_calls, strdup_calls;
+static bool fail_read, fail_delete, restore_collision, change_after_move;
 
 static unsigned role_of(int fd) {
     for (int i = 0; i < owned_count; ++i) if (owned_fds[i] == fd) return (unsigned)owned_roles[i];
@@ -50,7 +51,7 @@ static void replace_after_inspection(void) {
             write_bytes(newer_path, "replacement-parent-newer") != 0) fixture_error = true;
     } else {
         if (rename(old_path, saved_old) != 0) { fixture_error = true; return; }
-        if (kind == 2) {
+        if (kind == 2 || kind == 4) {
             if (write_bytes(old_path, "replacement-leaf") != 0) fixture_error = true;
         } else if (symlink(target, old_path) != 0) {
             fixture_error = true;
@@ -60,7 +61,7 @@ static void replace_after_inspection(void) {
 
 static void inspected(const struct stat *info) {
     candidate_stats++;
-    if (!swap_kind) return;
+    if (!swap_kind || swap_kind == 4) return;
     unsigned bit = (info->st_dev == old_identity.st_dev && info->st_ino == old_identity.st_ino) ? 1u :
                    (info->st_dev == newer_identity.st_dev && info->st_ino == newer_identity.st_ino) ? 2u : 0u;
     if (bit && !(seen_mask & bit)) {
@@ -87,7 +88,11 @@ int __wrap_openat(int fd, const char *name, int flags, ...) {
         if (owned_count >= 256) { fixture_error = true; close(result); errno = EMFILE; return -1; }
         owned_fds[owned_count] = result;
         owned_roles[owned_count++] = candidate ? 1 : 2;
-        if (candidate) candidate_opens++;
+        if (candidate) {
+            candidate_opens++;
+            unsigned pins = pin_count();
+            if (pins > max_pins) max_pins = pins;
+        }
         if (flags & O_DIRECTORY) private_fd = result;
     }
     return result;
@@ -127,7 +132,12 @@ struct dirent *__wrap_readdir(DIR *d) {
     struct dirent *entry = __real_readdir(d);
     if (active && repeat_name) {
         if (entry && !strcmp(entry->d_name, "20240102T000000Z.sqlite3")) {
-            repeat_entry = *entry; repeat_ready = true;
+            repeat_entry.d_ino = entry->d_ino;
+#ifdef _DIRENT_HAVE_D_TYPE
+            repeat_entry.d_type = entry->d_type;
+#endif
+            snprintf(repeat_entry.d_name, sizeof(repeat_entry.d_name), "%s", entry->d_name);
+            repeat_ready = true;
         } else if (!entry && repeat_ready && !repeated_name) {
             repeated_name = true; return &repeat_entry;
         }
@@ -136,12 +146,18 @@ struct dirent *__wrap_readdir(DIR *d) {
 }
 void *__real_realloc(void *, size_t);
 void *__wrap_realloc(void *p, size_t n) {
-    if (active && fail_realloc) { fail_realloc = false; fault_hits++; errno = ENOMEM; return NULL; }
+    if (active && fail_realloc_after >= 0 &&
+        realloc_calls++ == (unsigned)fail_realloc_after) {
+        fault_hits++; errno = ENOMEM; return NULL;
+    }
     return __real_realloc(p, n);
 }
 char *__real_strdup(const char *);
 char *__wrap_strdup(const char *p) {
-    if (active && fail_strdup) { fail_strdup = false; fault_hits++; errno = ENOMEM; return NULL; }
+    if (active && fail_strdup_after >= 0 &&
+        strdup_calls++ == (unsigned)fail_strdup_after) {
+        fault_hits++; errno = ENOMEM; return NULL;
+    }
     return __real_strdup(p);
 }
 long __real_syscall(long, ...);
@@ -152,6 +168,7 @@ long __wrap_syscall(long number, ...) {
     int to = va_arg(a, int); const char *dest = va_arg(a, const char *);
     unsigned flags = va_arg(a, unsigned); va_end(a);
     if (flags != 1U) { fixture_error = true; errno = EINVAL; return -1; }
+    if (active && to == private_fd && swap_kind == 4) replace_after_inspection();
     if (active && to == private_fd && move_error) { fault_hits++; errno = move_error; return -1; }
     long result = __real_syscall(number, from, name, to, dest, flags);
     if (active && result == 0 && to == private_fd) {
@@ -218,10 +235,11 @@ static int remove_owned_tree(const char *path) {
 
 void setUp(void) {
     swap_kind = 0;
-    swaps = inspected_files = seen_mask = candidate_stats = candidate_opens = fault_hits = pins_at_swap = 0;
+    swaps = inspected_files = seen_mask = candidate_stats = candidate_opens = fault_hits = pins_at_swap = max_pins = 0;
     owned_count = 0; private_fd = -1; held_directory = NULL; active = false;
-    fail_open_after = fail_stat_after = -1; move_error = 0;
-    fail_realloc = fail_strdup = fail_read = fail_delete = restore_collision = change_after_move = false;
+    fail_open_after = fail_stat_after = fail_realloc_after = fail_strdup_after = -1;
+    realloc_calls = strdup_calls = 0; move_error = 0;
+    fail_read = fail_delete = restore_collision = change_after_move = false;
     repeat_name = repeated_name = repeat_ready = false;
     fixture_error = false;
     strcpy(root, "/tmp/lightnvr-retention-identity-XXXXXX");
@@ -269,6 +287,29 @@ void test_retention_keeps_newest_and_excludes_unpublished_artifacts(void) {
 void test_retention_within_limit_preserves_all_bytes(void) {
     TEST_ASSERT_EQUAL_INT(0, prune(2));
     assert_bytes(old_path, "inspected-old");
+    assert_bytes(newer_path, "inspected-newer");
+}
+
+void test_retention_orders_same_second_suffixes_numerically(void) {
+    char suffix_two[384], suffix_ten[384];
+    snprintf(suffix_two, sizeof(suffix_two), "%s/20240103T000000Z-2.sqlite3", backups);
+    snprintf(suffix_ten, sizeof(suffix_ten), "%s/20240103T000000Z-10.sqlite3", backups);
+    TEST_ASSERT_EQUAL_INT(0, write_bytes(suffix_two, "suffix-two"));
+    TEST_ASSERT_EQUAL_INT(0, write_bytes(suffix_ten, "suffix-ten"));
+    TEST_ASSERT_EQUAL_INT(0, prune(1));
+    TEST_ASSERT_FALSE(exists(old_path));
+    TEST_ASSERT_FALSE(exists(newer_path));
+    TEST_ASSERT_FALSE(exists(suffix_two));
+    assert_bytes(suffix_ten, "suffix-ten");
+}
+
+void test_retention_places_foreign_names_before_generated_backups(void) {
+    char foreign[384];
+    snprintf(foreign, sizeof(foreign), "%s/operator-10.sqlite3", backups);
+    TEST_ASSERT_EQUAL_INT(0, write_bytes(foreign, "foreign"));
+    TEST_ASSERT_EQUAL_INT(0, prune(1));
+    TEST_ASSERT_FALSE(exists(foreign));
+    TEST_ASSERT_FALSE(exists(old_path));
     assert_bytes(newer_path, "inspected-newer");
 }
 
@@ -328,14 +369,27 @@ static void test_collection_stat_failure_preserves_all(void) {
     TEST_ASSERT_EQUAL_UINT(1, fault_hits);
     assert_both_originals();
 }
-static void test_collection_realloc_failure_preserves_all(void) {
-    fail_realloc = true;
+static void test_collection_realloc_growth_failure_preserves_all(void) {
+    /* Fail realloc after initial successful allocations so cleanup runs on
+     * a partially populated candidate inventory. */
+    for (unsigned i = 0; i < 8; ++i) {
+        char path[384];
+        snprintf(path, sizeof(path), "%s/20230101T%06uZ.sqlite3", backups, i);
+        TEST_ASSERT_EQUAL_INT(0, write_bytes(path, "older"));
+    }
+    fail_realloc_after = 1;
     TEST_ASSERT_NOT_EQUAL(0, prune(1));
     TEST_ASSERT_EQUAL_UINT(1, fault_hits);
     assert_both_originals();
+    for (unsigned i = 0; i < 8; ++i) {
+        char path[384];
+        snprintf(path, sizeof(path), "%s/20230101T%06uZ.sqlite3", backups, i);
+        assert_bytes(path, "older");
+    }
 }
-static void test_collection_strdup_failure_preserves_all(void) {
-    fail_strdup = true;
+static void test_collection_strdup_late_failure_preserves_all(void) {
+    /* Fail strdup after at least one prior name has been collected. */
+    fail_strdup_after = 1;
     TEST_ASSERT_NOT_EQUAL(0, prune(1));
     TEST_ASSERT_EQUAL_UINT(1, fault_hits);
     assert_both_originals();
@@ -379,23 +433,28 @@ static void test_changed_after_move_is_restored_and_pass_stops(void) {
     assert_bytes(old_path, "inspected-old-changed");
     assert_bytes(newer_path, "inspected-newer");
 }
-static void test_both_selection_inodes_remain_pinned_during_replacement(void) {
-    swap_kind = 2;
+static void test_selected_inode_remains_pinned_during_replacement(void) {
+    /* Replace the leaf immediately before the move, while its verified inode
+     * is pinned by the deletion candidate descriptor. */
+    swap_kind = 4;
     TEST_ASSERT_NOT_EQUAL(0, prune(1));
     TEST_ASSERT_EQUAL_UINT(1, swaps);
-    TEST_ASSERT_EQUAL_UINT(2, pins_at_swap);
+    TEST_ASSERT_EQUAL_UINT(1, pins_at_swap);
     assert_bytes(old_path, "replacement-leaf");
     assert_bytes(saved_old, "inspected-old");
 }
 static void test_more_than_sixty_four_backups_preserve_configured_order(void) {
     for (unsigned i = 0; i < 70; ++i) {
-        char path[384]; snprintf(path, sizeof(path), "%s/20230101T%06uZ.sqlite3", backups, i);
+        unsigned mm = i / 60, ss = i % 60;
+        char path[384]; snprintf(path, sizeof(path), "%s/20230101T00%02u%02uZ.sqlite3", backups, mm, ss);
         TEST_ASSERT_EQUAL_INT(0, write_bytes(path, "older"));
     }
     TEST_ASSERT_EQUAL_INT(0, prune(2));
+    TEST_ASSERT_EQUAL_UINT(1, max_pins);
     assert_both_originals();
     for (unsigned i = 0; i < 70; ++i) {
-        char path[384]; snprintf(path, sizeof(path), "%s/20230101T%06uZ.sqlite3", backups, i);
+        unsigned mm = i / 60, ss = i % 60;
+        char path[384]; snprintf(path, sizeof(path), "%s/20230101T00%02u%02uZ.sqlite3", backups, mm, ss);
         TEST_ASSERT_FALSE(exists(path));
     }
 }
@@ -435,19 +494,21 @@ int main(void) {
     UNITY_BEGIN();
     RUN_TEST(test_retention_keeps_newest_and_excludes_unpublished_artifacts);
     RUN_TEST(test_retention_within_limit_preserves_all_bytes);
+    RUN_TEST(test_retention_orders_same_second_suffixes_numerically);
+    RUN_TEST(test_retention_places_foreign_names_before_generated_backups);
     RUN_TEST(test_parent_replacement_cannot_redirect_retention_unlink);
     RUN_TEST(test_changed_regular_leaf_is_retained_after_inspection);
     RUN_TEST(test_changed_symlink_leaf_and_target_are_retained);
     RUN_TEST(test_collection_emfile_preserves_all_and_closes_pins);
     RUN_TEST(test_collection_stat_failure_preserves_all);
-    RUN_TEST(test_collection_realloc_failure_preserves_all);
-    RUN_TEST(test_collection_strdup_failure_preserves_all);
+    RUN_TEST(test_collection_realloc_growth_failure_preserves_all);
+    RUN_TEST(test_collection_strdup_late_failure_preserves_all);
     RUN_TEST(test_readdir_error_does_not_turn_partial_collection_into_retention);
     RUN_TEST(test_unsupported_move_preserves_published_backup);
     RUN_TEST(test_unlink_failure_restores_without_overwrite);
     RUN_TEST(test_restore_collision_retains_quarantined_original);
     RUN_TEST(test_changed_after_move_is_restored_and_pass_stops);
-    RUN_TEST(test_both_selection_inodes_remain_pinned_during_replacement);
+    RUN_TEST(test_selected_inode_remains_pinned_during_replacement);
     RUN_TEST(test_more_than_sixty_four_backups_preserve_configured_order);
     RUN_TEST(test_published_suffix_symlink_and_fifo_are_not_counted_or_removed);
     RUN_TEST(test_repeated_selected_name_aborts_before_any_deletion);

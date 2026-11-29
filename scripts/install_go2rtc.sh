@@ -13,6 +13,7 @@ GO2RTC_SOURCE_DIR="$SCRIPT_DIR/../go2rtc"
 
 # Display usage information
 usage() {
+    local exit_code="${1:-1}"
     echo "Usage: $0 [options]"
     echo "Options:"
     echo "  -d, --install-dir DIR   Installation directory for go2rtc binary (default: $INSTALL_DIR)"
@@ -20,26 +21,38 @@ usage() {
     echo "  -a, --arch ARCH         Architecture (default: auto-detected, current: $ARCH)"
     echo "  Requires Go and an initialized go2rtc submodule."
     echo "  -h, --help              Display this help message"
-    exit 1
+    exit "$exit_code"
 }
 
 # Parse command line arguments
 while [[ $# -gt 0 ]]; do
     case $1 in
         -d|--install-dir)
+            if [[ -z "${2:-}" || "$2" == -* ]]; then
+                echo "Error: --install-dir requires a non-empty value." >&2
+                exit 1
+            fi
             INSTALL_DIR="$2"
             shift 2
             ;;
         -c|--config-dir)
+            if [[ -z "${2:-}" || "$2" == -* ]]; then
+                echo "Error: --config-dir requires a non-empty value." >&2
+                exit 1
+            fi
             CONFIG_DIR="$2"
             shift 2
             ;;
         -a|--arch)
+            if [[ -z "${2:-}" || "$2" == -* ]]; then
+                echo "Error: --arch requires a non-empty value." >&2
+                exit 1
+            fi
             ARCH="$2"
             shift 2
             ;;
         -h|--help)
-            usage
+            usage 0
             ;;
         *)
             echo "Unknown option: $1"
@@ -87,7 +100,7 @@ GO2RTC_INSTALL_TEMP=""
 trap 'rm -rf "$GO2RTC_BUILD_DIR"; if [ -n "$GO2RTC_INSTALL_TEMP" ]; then rm -f "$GO2RTC_INSTALL_TEMP"; fi' EXIT
 (
     cd "$GO2RTC_SOURCE_DIR"
-    GOOS=linux GOARCH="$GO2RTC_GOARCH" GOARM="${GO2RTC_GOARM:-}" CGO_ENABLED=0 \
+    GOTOOLCHAIN=auto GOOS=linux GOARCH="$GO2RTC_GOARCH" GOARM="${GO2RTC_GOARM:-}" CGO_ENABLED=0 \
         go build -trimpath -ldflags="-s -w" -o "$GO2RTC_BUILD_DIR/go2rtc" .
 )
 mkdir -p "$INSTALL_DIR" "$CONFIG_DIR"
@@ -105,6 +118,9 @@ if [ ! -f "$CONFIG_DIR/go2rtc.yaml" ]; then
 api:
   listen: 127.0.0.1:1984
   base_path: /go2rtc
+
+rtsp:
+  listen: 127.0.0.1:8554
 
 webrtc:
   ice_servers:

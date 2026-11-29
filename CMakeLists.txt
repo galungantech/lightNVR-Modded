@@ -8,7 +8,7 @@ if(CMAKE_VERSION VERSION_GREATER_EQUAL "4.0")
     set(CMAKE_POLICY_VERSION_MINIMUM 3.5 CACHE STRING "" FORCE)
 endif()
 
-project(LightNVR VERSION 0.48.2.4 LANGUAGES C CXX)
+project(LightNVR VERSION 0.49.2 LANGUAGES C CXX)
 
 # Set C/C++ standards
 set(CMAKE_C_STANDARD 11)
@@ -88,6 +88,12 @@ option(ENABLE_GO2RTC "Enable go2rtc integration for WebRTC streaming" ON)
 set(GO2RTC_BINARY_PATH "/usr/local/bin/go2rtc" CACHE STRING "Path to go2rtc binary")
 set(GO2RTC_CONFIG_DIR "/etc/lightnvr/go2rtc" CACHE STRING "Directory for go2rtc configuration files")
 set(GO2RTC_API_PORT 1984 CACHE STRING "Port for go2rtc HTTP API")
+if(NOT "${GO2RTC_API_PORT}" MATCHES "^[0-9]+$")
+    message(FATAL_ERROR "GO2RTC_API_PORT must be a decimal integer in range 1..65535 (got: '${GO2RTC_API_PORT}')")
+endif()
+if(GO2RTC_API_PORT LESS 1 OR GO2RTC_API_PORT GREATER 65535)
+    message(FATAL_ERROR "GO2RTC_API_PORT must be in range 1..65535 (got: '${GO2RTC_API_PORT}')")
+endif()
 
 # llhttp download configuration. Avoid the LLHTTP_VERSION name because
 # pkg_check_modules(LLHTTP ...) owns that variable when libllhttp is probed.
@@ -127,19 +133,17 @@ add_compile_options(
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 
 # Add ASan/UBSan flags for Debug builds with GCC/Clang
-if(CMAKE_BUILD_TYPE STREQUAL "Debug")
-    if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-        message(STATUS "Enabling AddressSanitizer and UndefinedBehaviorSanitizer for Debug build")
-        add_compile_options(-fsanitize=address,undefined)
-        add_link_options(-fsanitize=address,undefined)
-        add_compile_options(-ggdb3)
+if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang" AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    message(STATUS "Configuring AddressSanitizer and UndefinedBehaviorSanitizer for Debug configuration")
+    add_compile_options($<$<CONFIG:Debug>:-fsanitize=address,undefined>)
+    add_link_options($<$<CONFIG:Debug>:-fsanitize=address,undefined>)
+    add_compile_options($<$<CONFIG:Debug>:-ggdb3>)
 
-        # Improved debugging experience
-        add_compile_options(-fno-omit-frame-pointer -fno-optimize-sibling-calls)
-        add_compile_options(-fno-inline -fno-inline-functions)
-    else()
-        message(STATUS "Compiler (${CMAKE_C_COMPILER_ID}/${CMAKE_CXX_COMPILER_ID}) does not support sanitizers or build type is not Debug, skipping sanitizer flags.")
-    endif()
+    # Improved debugging experience
+    add_compile_options($<$<CONFIG:Debug>:-fno-omit-frame-pointer> $<$<CONFIG:Debug>:-fno-optimize-sibling-calls>)
+    add_compile_options($<$<CONFIG:Debug>:-fno-inline> $<$<CONFIG:Debug>:-fno-inline-functions>)
+else()
+    message(STATUS "Compiler (${CMAKE_C_COMPILER_ID}/${CMAKE_CXX_COMPILER_ID}) does not support sanitizers, skipping sanitizer flags.")
 endif()
 
 # Create project-specific include directory
@@ -147,14 +151,14 @@ set(LIGHTNVR_INCLUDE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/include)
 
 # Find required packages
 find_package(PkgConfig REQUIRED)
-pkg_check_modules(FFMPEG REQUIRED
+pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET
     libavcodec>=61
     libavformat>=61
     libavutil>=59
     libswscale>=8
     libswresample>=5)
-pkg_check_modules(SQLITE REQUIRED sqlite3)
-pkg_check_modules(CURL REQUIRED libcurl)
+pkg_check_modules(SQLITE REQUIRED IMPORTED_TARGET sqlite3)
+pkg_check_modules(CURL REQUIRED IMPORTED_TARGET libcurl)
 option(ENABLE_S3_ARCHIVE "Enable S3 archive targets (requires libcurl 7.75+)" ON)
 if(ENABLE_S3_ARCHIVE AND CURL_VERSION VERSION_LESS "7.75.0")
     message(FATAL_ERROR "S3 archival requires libcurl >= 7.75. Use -DENABLE_S3_ARCHIVE=OFF for filesystem-only builds.")
@@ -212,8 +216,10 @@ endif()
 # find_library fallback's library list empty and broke the link.
 unset(MBEDTLS_DETECTION_DONE CACHE)
 macro(DETECT_MBEDTLS)
-    pkg_check_modules(MBEDTLS QUIET mbedtls mbedcrypto mbedx509)
-    if (NOT MBEDTLS_FOUND)
+    pkg_check_modules(PC_MBEDTLS QUIET IMPORTED_TARGET mbedtls mbedx509 mbedcrypto)
+    if (PC_MBEDTLS_FOUND)
+        set(MBEDTLS_LIBRARIES PkgConfig::PC_MBEDTLS)
+    else()
         find_path(MBEDTLS_INCLUDE_DIRS "mbedtls/version.h" DOC "mbedtls include directory")
         find_library(MBEDTLS_LIBRARY NAMES mbedtls)
         find_library(MBEDCRYPTO_LIBRARY NAMES mbedcrypto)
@@ -221,7 +227,7 @@ macro(DETECT_MBEDTLS)
         if(NOT MBEDTLS_INCLUDE_DIRS OR NOT MBEDTLS_LIBRARY OR NOT MBEDCRYPTO_LIBRARY OR NOT MBEDX509_LIBRARY)
             message(FATAL_ERROR "mbedTLS is required (for ONVIF, authentication and HTTPS) but was not found. Missing one or more of: headers (mbedtls/version.h), libmbedtls, libmbedcrypto, libmbedx509.")
         endif()
-        set(MBEDTLS_LIBRARIES ${MBEDTLS_LIBRARY} ${MBEDCRYPTO_LIBRARY} ${MBEDX509_LIBRARY})
+        set(MBEDTLS_LIBRARIES ${MBEDTLS_LIBRARY} ${MBEDX509_LIBRARY} ${MBEDCRYPTO_LIBRARY})
     endif()
 endmacro()
 
@@ -249,25 +255,17 @@ list(APPEND SSL_INCLUDE_DIRS ${MBEDTLS_INCLUDE_DIRS})
 list(APPEND SSL_LIBRARIES ${MBEDTLS_LIBRARIES})
 message(STATUS "ONVIF and authentication system enabled, linking with mbedTLS for cryptographic functions")
 
-# Explicitly add mbedcrypto to the link libraries
-# Use CMake's standard library search paths for portability across distros/platforms.
-find_library(MBEDCRYPTO_LIBRARY NAMES mbedcrypto)
-
-if(MBEDCRYPTO_LIBRARY)
-    message(STATUS "Found mbedcrypto library: ${MBEDCRYPTO_LIBRARY}")
-    list(APPEND SSL_LIBRARIES ${MBEDCRYPTO_LIBRARY})
-else()
-    message(FATAL_ERROR "mbedcrypto library not found. Please install the mbedTLS development package.")
-endif()
+# mbedTLS link requirements (including mbedcrypto) are provided by DETECT_MBEDTLS().
+# Avoid a second manual find_library() lookup, which can miss pkg-config-only paths.
 
 # Find cJSON (required dependency)
-pkg_check_modules(CJSON QUIET libcjson)
+pkg_check_modules(CJSON QUIET IMPORTED_TARGET libcjson)
 if(CJSON_FOUND)
     message(STATUS "Found cJSON via pkg-config: ${CJSON_LIBRARIES}")
     message(STATUS "cJSON include dirs: ${CJSON_INCLUDE_DIRS}")
 else()
     # Try alternative pkg-config name
-    pkg_check_modules(CJSON QUIET cjson)
+    pkg_check_modules(CJSON QUIET IMPORTED_TARGET cjson)
     if(CJSON_FOUND)
         message(STATUS "Found cJSON via pkg-config (alternative): ${CJSON_LIBRARIES}")
     else()
@@ -292,6 +290,10 @@ else()
             endif()
         endif()
     endif()
+endif()
+set(CJSON_LINK_LIB ${CJSON_LIBRARIES})
+if(TARGET PkgConfig::CJSON)
+    set(CJSON_LINK_LIB PkgConfig::CJSON)
 endif()
 
 # Set up SOD library if enabled
@@ -383,15 +385,16 @@ message(STATUS "Using libuv + llhttp HTTP backend")
 add_definitions(-DHTTP_BACKEND_LIBUV)
 
 # Find libuv
-pkg_check_modules(LIBUV REQUIRED libuv)
+pkg_check_modules(LIBUV REQUIRED IMPORTED_TARGET libuv)
 
 # llhttp - try to find via pkg-config first, otherwise download and build
-pkg_check_modules(LLHTTP QUIET libllhttp)
+pkg_check_modules(LLHTTP QUIET IMPORTED_TARGET libllhttp)
 if(NOT LLHTTP_FOUND)
     # Check if llhttp is in external directory, downloading any missing files.
     # A partial prior download can leave src/llhttp.c present while api.c/http.c
     # are absent, which would otherwise fail later with "No SOURCES given".
-    set(LLHTTP_DIR "${CMAKE_CURRENT_SOURCE_DIR}/external/llhttp")
+    # Use a build-local directory to avoid races between concurrent build dirs.
+    set(LLHTTP_DIR "${CMAKE_CURRENT_BINARY_DIR}/external/llhttp")
     set(LLHTTP_REQUIRED_FILES
         "src/llhttp.c"
         "src/api.c"
@@ -417,20 +420,41 @@ if(NOT LLHTTP_FOUND)
         set(LLHTTP_VERIFY_HASHES TRUE)
     else()
         set(LLHTTP_VERIFY_HASHES FALSE)
-        # A nonempty source-tree cache may belong to the default tag or a
-        # different override. Isolate alternate refs (including their type).
-        string(SHA256 LLHTTP_REF_CACHE_KEY
-               "${LLHTTP_DOWNLOAD_REF_TYPE}:${LLHTTP_DOWNLOAD_REF}")
-        set(LLHTTP_DIR "${CMAKE_CURRENT_BINARY_DIR}/_deps/llhttp-${LLHTTP_REF_CACHE_KEY}")
     endif()
     if(LLHTTP_DOWNLOAD_REF_TYPE STREQUAL "tag")
-        set(LLHTTP_REF_PATH "refs/tags/${LLHTTP_DOWNLOAD_REF}")
+        set(LLHTTP_RESOLVED_REF "${LLHTTP_DOWNLOAD_REF}")
+        set(LLHTTP_REF_PATH "refs/tags/${LLHTTP_RESOLVED_REF}")
     elseif(LLHTTP_DOWNLOAD_REF_TYPE STREQUAL "branch")
-        set(LLHTTP_REF_PATH "refs/heads/${LLHTTP_DOWNLOAD_REF}")
+        set(LLHTTP_BRANCH_API_URL "https://api.github.com/repos/nodejs/llhttp/commits/${LLHTTP_DOWNLOAD_REF}")
+        file(DOWNLOAD
+            "${LLHTTP_BRANCH_API_URL}"
+            "${CMAKE_CURRENT_BINARY_DIR}/llhttp-branch-head.json"
+            STATUS LLHTTP_BRANCH_API_STATUS
+            TLS_VERIFY ON
+        )
+        list(GET LLHTTP_BRANCH_API_STATUS 0 LLHTTP_BRANCH_API_STATUS_CODE)
+        if(NOT LLHTTP_BRANCH_API_STATUS_CODE EQUAL 0)
+            message(FATAL_ERROR "Failed to resolve LLHTTP branch '${LLHTTP_DOWNLOAD_REF}' to a commit.")
+        endif()
+        file(READ "${CMAKE_CURRENT_BINARY_DIR}/llhttp-branch-head.json" LLHTTP_BRANCH_API_BODY)
+        string(REGEX MATCH "\"sha\"[ \t]*:[ \t]*\"([0-9a-fA-F]+)\"" LLHTTP_SHA_MATCH "${LLHTTP_BRANCH_API_BODY}")
+        set(LLHTTP_RESOLVED_REF "${CMAKE_MATCH_1}")
+        string(LENGTH "${LLHTTP_RESOLVED_REF}" LLHTTP_RESOLVED_REF_LENGTH)
+        if(NOT LLHTTP_RESOLVED_REF_LENGTH EQUAL 40)
+            message(FATAL_ERROR "Unable to parse commit SHA for LLHTTP branch '${LLHTTP_DOWNLOAD_REF}'.")
+        endif()
+        set(LLHTTP_REF_PATH "${LLHTTP_RESOLVED_REF}")
     elseif(LLHTTP_DOWNLOAD_REF_TYPE STREQUAL "commit")
-        set(LLHTTP_REF_PATH "${LLHTTP_DOWNLOAD_REF}")
+        set(LLHTTP_RESOLVED_REF "${LLHTTP_DOWNLOAD_REF}")
+        set(LLHTTP_REF_PATH "${LLHTTP_RESOLVED_REF}")
     else()
         message(FATAL_ERROR "Invalid LLHTTP_DOWNLOAD_REF_TYPE='${LLHTTP_DOWNLOAD_REF_TYPE}'. Expected one of: tag, branch, commit.")
+    endif()
+    if(NOT LLHTTP_VERIFY_HASHES)
+        # A moving branch must not reuse cached files from an older head.
+        string(SHA256 LLHTTP_REF_CACHE_KEY
+               "${LLHTTP_DOWNLOAD_REF_TYPE}:${LLHTTP_RESOLVED_REF}")
+        set(LLHTTP_DIR "${CMAKE_CURRENT_BINARY_DIR}/_deps/llhttp-${LLHTTP_REF_CACHE_KEY}")
     endif()
     set(LLHTTP_BASE_URL "https://raw.githubusercontent.com/nodejs/llhttp/${LLHTTP_REF_PATH}")
 
@@ -470,11 +494,12 @@ if(NOT LLHTTP_FOUND)
             endif()
             get_filename_component(LLHTTP_LOCAL_DIR "${LLHTTP_LOCAL_PATH}" DIRECTORY)
             file(MAKE_DIRECTORY "${LLHTTP_LOCAL_DIR}")
-            file(REMOVE "${LLHTTP_LOCAL_PATH}")
+            set(LLHTTP_TEMP_PATH "${LLHTTP_LOCAL_PATH}.tmp")
+            file(REMOVE "${LLHTTP_LOCAL_PATH}" "${LLHTTP_TEMP_PATH}")
 
             file(DOWNLOAD
                 "${LLHTTP_BASE_URL}/${LLHTTP_FILE}"
-                "${LLHTTP_LOCAL_PATH}"
+                "${LLHTTP_TEMP_PATH}"
                 SHOW_PROGRESS
                 STATUS LLHTTP_DOWNLOAD_STATUS
                 TLS_VERIFY ON
@@ -483,13 +508,16 @@ if(NOT LLHTTP_FOUND)
             list(GET LLHTTP_DOWNLOAD_STATUS 0 LLHTTP_STATUS_CODE)
             list(GET LLHTTP_DOWNLOAD_STATUS 1 LLHTTP_STATUS_MESSAGE)
             if(NOT LLHTTP_STATUS_CODE EQUAL 0)
+                file(REMOVE "${LLHTTP_TEMP_PATH}" "${LLHTTP_LOCAL_PATH}")
                 message(FATAL_ERROR
                     "Failed to download llhttp ${LLHTTP_FILE}: ${LLHTTP_STATUS_MESSAGE}")
             endif()
-            file(READ "${LLHTTP_LOCAL_PATH}" LLHTTP_FILE_PROBE LIMIT 1)
+            file(READ "${LLHTTP_TEMP_PATH}" LLHTTP_FILE_PROBE LIMIT 1)
             if(LLHTTP_FILE_PROBE STREQUAL "")
+                file(REMOVE "${LLHTTP_TEMP_PATH}" "${LLHTTP_LOCAL_PATH}")
                 message(FATAL_ERROR "Downloaded llhttp ${LLHTTP_FILE} is empty")
             endif()
+            file(RENAME "${LLHTTP_TEMP_PATH}" "${LLHTTP_LOCAL_PATH}")
         endif()
     endforeach()
 
@@ -501,12 +529,12 @@ if(NOT LLHTTP_FOUND)
     )
     add_library(llhttp_lib STATIC ${LLHTTP_SOURCES})
     target_include_directories(llhttp_lib PUBLIC "${LLHTTP_DIR}/include")
-    set(HTTP_BACKEND_LIBS llhttp_lib ${LIBUV_LIBRARIES})
+    set(HTTP_BACKEND_LIBS llhttp_lib PkgConfig::LIBUV)
     set(LLHTTP_INCLUDE_DIRS "${LLHTTP_DIR}/include")
     message(STATUS "Building llhttp from source")
 else()
     message(STATUS "Found llhttp via pkg-config: ${LLHTTP_LIBRARIES}")
-    set(HTTP_BACKEND_LIBS ${LLHTTP_LIBRARIES} ${LIBUV_LIBRARIES})
+    set(HTTP_BACKEND_LIBS PkgConfig::LLHTTP PkgConfig::LIBUV)
 endif()
 
 set(HTTP_BACKEND_INCLUDE_DIRS ${LIBUV_INCLUDE_DIRS} ${LLHTTP_INCLUDE_DIRS})
@@ -701,11 +729,12 @@ set(HLS_UNIFIED_THREAD_SOURCES
 # Set up go2rtc integration if enabled
 set(GO2RTC_SOURCES "")
 if(ENABLE_GO2RTC)
-    add_subdirectory(src/video/go2rtc)
+    math(EXPR GO2RTC_API_PORT "0 + ${GO2RTC_API_PORT}")
     add_definitions(-DUSE_GO2RTC)
     add_definitions(-DGO2RTC_BINARY_PATH_RAW=\"${GO2RTC_BINARY_PATH}\")
     add_definitions(-DGO2RTC_CONFIG_DIR_RAW=\"${GO2RTC_CONFIG_DIR}\")
     add_definitions(-DGO2RTC_API_PORT=${GO2RTC_API_PORT})
+    add_subdirectory(src/video/go2rtc)
     message(STATUS "go2rtc integration enabled with binary path: ${GO2RTC_BINARY_PATH}")
     message(STATUS "go2rtc config directory: ${GO2RTC_CONFIG_DIR}")
     message(STATUS "go2rtc API port: ${GO2RTC_API_PORT}")
@@ -736,7 +765,7 @@ list(APPEND SOURCES ${GO2RTC_SOURCES})
 # Add libuv server sources
 list(APPEND SOURCES ${LIBUV_SERVER_SOURCES})
 
-# Define the shared library
+# Define the static library
 add_library(lightnvr_lib STATIC ${SOURCES})
 if(ENABLE_LITERT)
     target_compile_features(lightnvr_lib PRIVATE cxx_std_17)
@@ -756,13 +785,13 @@ target_link_libraries(lightnvr_lib PUBLIC
         ${HTTP_BACKEND_LIBS}
         inih_lib
         faac_lib
-        ${FFMPEG_LIBRARIES}
-        ${SQLITE_LIBRARIES}
-        ${CURL_LIBRARIES}
-        ${CJSON_LIBRARIES}
+        PkgConfig::FFMPEG
+        PkgConfig::SQLITE
+        PkgConfig::CURL
+        ${CJSON_LINK_LIB}
         ZLIB::ZLIB
         ${SSL_LIBRARIES}
-        pthread
+        Threads::Threads
         dl
         m
 )
@@ -801,18 +830,18 @@ if(ENABLE_SENTRY)
 endif()
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     add_executable(lightnvr-ffmpeg-guard src/tools/ffmpeg_rss_guard.c)
+    add_dependencies(lightnvr lightnvr-ffmpeg-guard)
     set_target_properties(lightnvr-ffmpeg-guard PROPERTIES
         RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
     # Audio workers receive RLIMIT_AS. ASan reserves a large virtual shadow
     # mapping before main(), so instrumenting this supervisor defeats that
     # limit in Debug builds. Keep gcov instrumentation from CMAKE_C_FLAGS.
-    if(CMAKE_BUILD_TYPE STREQUAL "Debug" AND
-       CMAKE_C_COMPILER_ID MATCHES "GNU|Clang" AND
+    if(CMAKE_C_COMPILER_ID MATCHES "GNU|Clang" AND
        CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         target_compile_options(lightnvr-ffmpeg-guard PRIVATE
-            -fno-sanitize=address,undefined)
+            $<$<CONFIG:Debug>:-fno-sanitize=address,undefined>)
         target_link_options(lightnvr-ffmpeg-guard PRIVATE
-            -fno-sanitize=address,undefined)
+            $<$<CONFIG:Debug>:-fno-sanitize=address,undefined>)
     endif()
 endif()
 
@@ -857,34 +886,24 @@ set_target_properties(lightnvr rebuild_recordings PROPERTIES
 # Link libraries for main executable
 target_link_libraries(lightnvr
         lightnvr_lib
-        ${HTTP_BACKEND_LIBS}
-        inih_lib
-        ${FFMPEG_LIBRARIES}
-        ${SQLITE_LIBRARIES}
-        ${CURL_LIBRARIES}
-        ZLIB::ZLIB
-        ${SSL_LIBRARIES}
         atomic
-        pthread
-        dl
-        m
 )
 
 # Link libraries for rebuild_recordings utility
 target_link_libraries(rebuild_recordings
-        ${CURL_LIBRARIES}
+        PkgConfig::CURL
         ${SSL_LIBRARIES}
         inih_lib
-        ${FFMPEG_LIBRARIES}
-        ${SQLITE_LIBRARIES}
+        PkgConfig::FFMPEG
+        PkgConfig::SQLITE
         pthread
         dl
         m
 )
 
 # Link cJSON (system library)
-target_link_libraries(lightnvr ${CJSON_LIBRARIES})
-target_link_libraries(rebuild_recordings ${CJSON_LIBRARIES})
+target_link_libraries(lightnvr ${CJSON_LINK_LIB})
+target_link_libraries(rebuild_recordings ${CJSON_LINK_LIB})
 
 # Link libyaml if available (used by src/utils/yaml_validate.c)
 # Use LDFLAGS to get both -L and -l from pkg-config so non-default prefixes work.
@@ -1023,14 +1042,10 @@ string(TIMESTAMP BUILD_DATE "%Y-%m-%d")
 
 # Create a version.h file in the build tree (out-of-source safe)
 file(MAKE_DIRECTORY "${GENERATED_INCLUDE_DIR}/core")
-file(READ
+configure_file(
         "${CMAKE_CURRENT_SOURCE_DIR}/include/core/version.h.in"
-        VERSION_H_IN
-)
-string(CONFIGURE "${VERSION_H_IN}" VERSION_H_OUT @ONLY)
-file(GENERATE
-        OUTPUT "${GENERATED_INCLUDE_DIR}/core/version.h"
-        CONTENT "${VERSION_H_OUT}"
+        "${GENERATED_INCLUDE_DIR}/core/version.h"
+        @ONLY
 )
 
 # Generate version.js for web interface

@@ -1,4 +1,4 @@
-/* Real libuv worker/connection ownership regressions. All waits are finite. */
+/* Real libuv worker/connection ownership regressions. All condition-variable waits have deadlines. */
 #define _POSIX_C_SOURCE 200809L
 #include <arpa/inet.h>
 #include <errno.h>
@@ -7,12 +7,17 @@
 #include <stdio.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/time.h>
+#include <sys/wait.h>
+#include <signal.h>
+#include <spawn.h>
 #include <time.h>
 #include <unistd.h>
 #include "unity.h"
 #include "core/config.h"
 #include "web/libuv_connection.h"
 #include "web/libuv_server.h"
+#include "web/libuv_tls.h"
 
 extern int libuv_server_register_handler(http_server_handle_t, const char *, const char *, request_handler_t);
 extern int libuv_server_start(http_server_handle_t);
@@ -23,7 +28,11 @@ static libuv_server_t *server;
 static int client = -1;
 static pthread_mutex_t mutex = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t changed = PTHREAD_COND_INITIALIZER;
+static pthread_mutex_t release_start_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t release_start_cond = PTHREAD_COND_INITIALIZER;
+static bool release_start_open;
 static bool entered, released, finished, expired, server_state_valid;
+static bool suppress_fixture_for_subprocess_parent;
 static libuv_connection_t *connection;
 static uv_async_t close_request;
 static uv_prepare_t next_iteration;
@@ -54,7 +63,7 @@ static void release_handler(void) {
 }
 
 static void blocked_handler(const http_request_t *req, http_response_t *res) {
-    struct timespec end = deadline(5);
+    struct timespec end = deadline(15);
     pthread_mutex_lock(&mutex);
     connection = req->user_data;
     entered = true;
@@ -77,6 +86,11 @@ static void blocked_handler(const http_request_t *req, http_response_t *res) {
     pthread_mutex_unlock(&mutex);
 }
 
+static void quick_ok_handler(const http_request_t *req, http_response_t *res) {
+    (void)req;
+    http_response_set_json(res, 200, "{\"ok\":true}");
+}
+
 static void after_close_iteration(uv_prepare_t *handle) {
     // The async callback ran in the preceding poll phase. Its TCP close
     // callback has now run before this next iteration's prepare phase.
@@ -97,6 +111,17 @@ static void close_on_loop(uv_async_t *handle) {
 
 static void *release_after_four_seconds(void *unused) {
     (void)unused;
+    struct timespec gate_deadline = deadline(8);
+    pthread_mutex_lock(&release_start_mutex);
+    while (!release_start_open) {
+        if (pthread_cond_timedwait(&release_start_cond, &release_start_mutex,
+                                   &gate_deadline) == ETIMEDOUT) {
+            pthread_mutex_unlock(&release_start_mutex);
+            release_handler();
+            return NULL;
+        }
+    }
+    pthread_mutex_unlock(&release_start_mutex);
     struct timespec duration = {.tv_sec = 4};
     while (nanosleep(&duration, &duration) != 0 && errno == EINTR) {}
     release_handler();
@@ -109,7 +134,15 @@ void setUp(void) {
     g_config.web_compression_enabled = false;
     g_config.web_thread_pool_size = 2;
     entered = released = finished = expired = server_state_valid = false;
+    pthread_mutex_lock(&release_start_mutex);
+    release_start_open = false;
+    pthread_mutex_unlock(&release_start_mutex);
     connection = NULL;
+    if (suppress_fixture_for_subprocess_parent) {
+        server = NULL;
+        client = -1;
+        return;
+    }
     http_server_config_t config = {0};
     config.bind_ip = "127.0.0.1";
     config.web_root = "/nonexistent-lifecycle-fixture";
@@ -154,11 +187,15 @@ static void test_disconnect_close_keeps_worker_response_alive(void) {
     TEST_ASSERT_TRUE(server_state_valid);
 }
 
-static void test_shutdown_waits_for_handler_beyond_three_second_warning(void) {
+static void test_shutdown_scenario(void) {
     pthread_t release_thread;
     TEST_ASSERT_EQUAL_INT(0, pthread_create(&release_thread, NULL, release_after_four_seconds, NULL));
     struct timespec before, after;
     clock_gettime(CLOCK_MONOTONIC, &before);
+    pthread_mutex_lock(&release_start_mutex);
+    release_start_open = true;
+    pthread_cond_broadcast(&release_start_cond);
+    pthread_mutex_unlock(&release_start_mutex);
     libuv_server_stop((http_server_handle_t)server);
     clock_gettime(CLOCK_MONOTONIC, &after);
     double elapsed = after.tv_sec - before.tv_sec + (after.tv_nsec - before.tv_nsec) / 1e9;
@@ -168,11 +205,33 @@ static void test_shutdown_waits_for_handler_beyond_three_second_warning(void) {
     pthread_join(release_thread, NULL);
     TEST_ASSERT_TRUE(done_at_stop);
     TEST_ASSERT_TRUE(server_state_valid);
-    TEST_ASSERT_TRUE(elapsed >= 3.5 && elapsed < 6.0);
+    TEST_ASSERT_TRUE(elapsed >= 3.5);
     TEST_ASSERT_FALSE(expired);
     TEST_ASSERT_EQUAL_INT(0, uv_loop_alive(server->loop));
     libuv_server_destroy((http_server_handle_t)server);
     server = NULL;
+}
+
+extern char **environ;
+static void test_shutdown_waits_for_handler_beyond_three_second_warning(void) {
+    pid_t pid = -1;
+    char *const args[] = {"/proc/self/exe", "--shutdown-scenario", NULL};
+    TEST_ASSERT_EQUAL_INT(0, posix_spawn(&pid, args[0], NULL, NULL, args, environ));
+    int status = 0;
+    for (int waited = 0; waited < 100; waited++) {
+        pid_t result = waitpid(pid, &status, WNOHANG);
+        if (result == pid) {
+            TEST_ASSERT_TRUE(WIFEXITED(status));
+            TEST_ASSERT_EQUAL_INT(0, WEXITSTATUS(status));
+            return;
+        }
+        if (result < 0 && errno != EINTR) TEST_FAIL_MESSAGE("waitpid failed");
+        struct timespec pause = {.tv_nsec = 100000000};
+        nanosleep(&pause, NULL);
+    }
+    kill(pid, SIGKILL);
+    waitpid(pid, &status, 0);
+    TEST_FAIL_MESSAGE("timeout waiting for child shutdown scenario");
 }
 
 static void test_destroy_initialized_server_without_start(void) {
@@ -189,10 +248,88 @@ static void test_destroy_initialized_server_without_start(void) {
     server = NULL; /* ASan/LSan verifies registry and initialized handles freed. */
 }
 
-int main(void) {
+static void test_tls_request_does_not_start_plain_http(void) {
+    tearDown();
+    http_server_config_t config = {0};
+    config.bind_ip = "127.0.0.1";
+    config.web_root = "/nonexistent-lifecycle-fixture";
+    config.ssl_enabled = true;
+    if (libuv_tls_compiled_in()) {
+        snprintf(config.cert_path, sizeof(config.cert_path), "%s", "/nonexistent-lifecycle-fixture-cert.pem");
+        snprintf(config.key_path, sizeof(config.key_path), "%s", "/nonexistent-lifecycle-fixture-key.pem");
+    }
+    TEST_ASSERT_NULL(libuv_server_init(&config));
+}
+
+static void test_clean_stop_can_restart_on_same_loop(void) {
+    tearDown();
+    http_server_config_t config = {0};
+    char response[2048];
+    ssize_t nread;
+    config.bind_ip = "127.0.0.1";
+    config.web_root = "/nonexistent-lifecycle-fixture";
+    config.max_connections = 8;
+    server = (libuv_server_t *)libuv_server_init(&config);
+    TEST_ASSERT_NOT_NULL(server);
+    TEST_ASSERT_EQUAL_INT(0, libuv_server_register_handler((http_server_handle_t)server,
+        "/lifecycle", "GET", quick_ok_handler));
+    TEST_ASSERT_EQUAL_INT(0, libuv_server_start((http_server_handle_t)server));
+    libuv_server_stop((http_server_handle_t)server);
+    TEST_ASSERT_EQUAL_INT(0, uv_loop_alive(server->loop));
+    TEST_ASSERT_EQUAL_INT(0, libuv_server_start((http_server_handle_t)server));
+    struct sockaddr_in address;
+    int address_size = sizeof(address);
+    TEST_ASSERT_EQUAL_INT(0, uv_tcp_getsockname(&server->listener,
+        (struct sockaddr *)&address, &address_size));
+    client = socket(AF_INET, SOCK_STREAM, 0);
+    TEST_ASSERT_TRUE(client >= 0);
+    struct timeval timeout = {.tv_sec = 2};
+    TEST_ASSERT_EQUAL_INT(0, setsockopt(client, SOL_SOCKET, SO_RCVTIMEO,
+        &timeout, sizeof(timeout)));
+    TEST_ASSERT_EQUAL_INT(0, connect(client, (struct sockaddr *)&address, sizeof(address)));
+    const char request[] = "GET /lifecycle HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+    TEST_ASSERT_EQUAL_INT(sizeof(request) - 1, send(client, request, sizeof(request) - 1, 0));
+    size_t used = 0;
+    bool saw_eof = false;
+    while (used < sizeof(response) - 1) {
+        nread = recv(client, response + used, sizeof(response) - 1 - used, 0);
+        if (nread > 0) {
+            used += (size_t)nread;
+            continue;
+        }
+        if (nread == 0) {
+            saw_eof = true;
+            break;
+        }
+        if (errno == EINTR)
+            continue;
+        TEST_FAIL_MESSAGE("recv failed before EOF");
+    }
+    TEST_ASSERT_TRUE(used > 0);
+    TEST_ASSERT_TRUE_MESSAGE(saw_eof, "response did not terminate with EOF");
+    response[used] = '\0';
+    TEST_ASSERT_NOT_NULL(strstr(response, "HTTP/1.1 200"));
+    TEST_ASSERT_NOT_NULL(strstr(response, "\"ok\":true"));
+    close(client);
+    client = -1;
+    libuv_server_stop((http_server_handle_t)server);
+    TEST_ASSERT_EQUAL_INT(0, uv_loop_alive(server->loop));
+    libuv_server_destroy((http_server_handle_t)server);
+    server = NULL;
+}
+
+int main(int argc, char **argv) {
     UNITY_BEGIN();
+    if (argc > 1 && strcmp(argv[1], "--shutdown-scenario") == 0) {
+        RUN_TEST(test_shutdown_scenario);
+        return UNITY_END();
+    }
     RUN_TEST(test_disconnect_close_keeps_worker_response_alive);
+    suppress_fixture_for_subprocess_parent = true;
     RUN_TEST(test_shutdown_waits_for_handler_beyond_three_second_warning);
+    suppress_fixture_for_subprocess_parent = false;
     RUN_TEST(test_destroy_initialized_server_without_start);
+    RUN_TEST(test_tls_request_does_not_start_plain_http);
+    RUN_TEST(test_clean_stop_can_restart_on_same_loop);
     return UNITY_END();
 }

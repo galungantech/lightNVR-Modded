@@ -11,6 +11,7 @@ import {validateGo2rtcConfiguration,getGo2rtcEffectiveConfiguration,getGo2rtcOve
  * Part of PRD UXD_01 §5.2 / T2 settings restructure (#399).
  */
 
+import { isMap, isScalar, parseDocument } from 'yaml';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import type {
   Go2rtcEffectiveConfig,
@@ -20,6 +21,7 @@ import type {
   SettingsTabProps,
 } from '../../../types/settings.ts';
 import { useEscapeKey } from '../../../hooks/useEscapeKey.ts';
+import { presetConflictValidation } from './presetConflictValidation.ts';
 
 interface Go2rtcTabProps extends SettingsTabProps {
   setSettings: SetSettings;
@@ -28,8 +30,8 @@ interface Go2rtcTabProps extends SettingsTabProps {
 // Max UTF-8 byte length for the override — matches the server cap.
 const GO2RTC_OVERRIDE_MAX_BYTES = 65535;
 
-// Curated example presets (T9 scope). Inserts at cursor / end — never
-// overwrites existing content.
+// Curated example presets (T9 scope). Presets are merged into the parsed
+// root mapping and the YAML is reserialized; this may change formatting.
 const OVERRIDE_PRESETS = [
   {
     label: 'ffmpeg copy mode (no transcode)',
@@ -97,6 +99,8 @@ function utf8ByteLength(s: string) {
 }
 
 export function Go2rtcTab({ settings, setSettings, handleInputChange, canModifySettings, t }: Go2rtcTabProps) {
+  const overrideBytes = utf8ByteLength(settings.go2rtcConfigOverride);
+  const overrideTooLarge = overrideBytes > GO2RTC_OVERRIDE_MAX_BYTES;
   // ---------- T9 — go2rtc override validation, preview, presets ----------
   const [overrideValidation, setOverrideValidation] = useState<Go2rtcOverrideValidation | null>(null); // null | { valid, error?, warnings, libyaml_available, skipped }
   const [overrideValidating, setOverrideValidating] = useState(false);
@@ -106,7 +110,21 @@ export function Go2rtcTab({ settings, setSettings, handleInputChange, canModifyS
   const [effectiveConfigLoading, setEffectiveConfigLoading] = useState(false);
   const [overrideStatus, setOverrideStatus] = useState<Go2rtcOverrideStatus | null>(null);
   const overrideValidateTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const validationGenerationRef = useRef(0);
+  const effectiveConfigGenerationRef = useRef(0);
   const isMountedRef = useRef(true);
+  const effectiveConfigDialogRef = useRef<HTMLDivElement>(null);
+  const effectiveConfigCloseButtonRef = useRef<HTMLButtonElement>(null);
+
+  const invalidateOverrideValidation = (clearResult = true) => {
+    validationGenerationRef.current += 1;
+    if (overrideValidateTimerRef.current) {
+      clearTimeout(overrideValidateTimerRef.current);
+      overrideValidateTimerRef.current = null;
+    }
+    setOverrideValidating(false);
+    if (clearResult) setOverrideValidation(null);
+  };
 
   useEffect(() => {
     isMountedRef.current = true;
@@ -119,17 +137,49 @@ export function Go2rtcTab({ settings, setSettings, handleInputChange, canModifyS
     };
   }, []);
 
-  const validateOverride = async (yaml: string) => {
-    if (isMountedRef.current) setOverrideValidating(true);
+  useEffect(() => {
+    if (!effectiveConfigOpen) return;
+    const previousFocus = document.activeElement as HTMLElement | null;
+    effectiveConfigCloseButtonRef.current?.focus();
+    const handleTab = (event: KeyboardEvent) => {
+      if (event.key !== 'Tab') return;
+      const dialog = effectiveConfigDialogRef.current;
+      if (!dialog) return;
+      const focusable = [...dialog.querySelectorAll<HTMLElement>('button:not([disabled]), [href], [tabindex]:not([tabindex="-1"])')];
+      const first = focusable[0];
+      const last = focusable[focusable.length - 1];
+      if (!first || !last) {
+        event.preventDefault();
+        dialog.focus();
+      } else if (!dialog.contains(document.activeElement)) {
+        event.preventDefault();
+        first.focus();
+      } else if (event.shiftKey && document.activeElement === first) {
+        event.preventDefault();
+        last.focus();
+      } else if (!event.shiftKey && document.activeElement === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+    document.addEventListener('keydown', handleTab);
+    return () => {
+      document.removeEventListener('keydown', handleTab);
+      if (previousFocus?.isConnected) previousFocus.focus();
+    };
+  }, [effectiveConfigOpen]);
+
+  const validateOverride = async (yaml: string, generation: number) => {
+    if (isMountedRef.current && validationGenerationRef.current === generation) setOverrideValidating(true);
     try {
       const result = await validateGo2rtcConfiguration({override:yaml || ''});
-      if (isMountedRef.current) setOverrideValidation(result);
+      if (isMountedRef.current && validationGenerationRef.current === generation) setOverrideValidation(result);
     } catch (_err) {
       // Network/HTTP failure — don't block the user, just clear stale state.
       // The save-side validator will catch any real problem on POST /api/settings.
-      if (isMountedRef.current) setOverrideValidation(null);
+      if (isMountedRef.current && validationGenerationRef.current === generation) setOverrideValidation(null);
     } finally {
-      if (isMountedRef.current) setOverrideValidating(false);
+      if (isMountedRef.current && validationGenerationRef.current === generation) setOverrideValidating(false);
     }
   };
 
@@ -140,18 +190,20 @@ export function Go2rtcTab({ settings, setSettings, handleInputChange, canModifyS
     const liveValue = (e && e.target && typeof (e.target as HTMLTextAreaElement).value === 'string')
       ? (e.target as HTMLTextAreaElement).value
       : settings.go2rtcConfigOverride;
+    const generationAtSchedule = ++validationGenerationRef.current;
     overrideValidateTimerRef.current = setTimeout(
-      () => validateOverride(liveValue),
+      () => validateOverride(liveValue, generationAtSchedule),
       200
     );
   };
 
   const handleOverrideChange = (e: Event) => {
-    setOverrideValidation(null);
+    invalidateOverrideValidation();
     handleInputChange(e);
   };
 
   const loadEffectiveConfig = async () => {
+    const generation = ++effectiveConfigGenerationRef.current;
     setEffectiveConfigOpen(true);
     setEffectiveConfigLoading(true);
     setOverrideStatus(null);
@@ -164,14 +216,18 @@ export function Go2rtcTab({ settings, setSettings, handleInputChange, canModifyS
         getGo2rtcEffectiveConfiguration(),
         getGo2rtcOverrideDiagnostics().catch(() => null),
       ]);
-      if (isMountedRef.current) {
+      if (isMountedRef.current && effectiveConfigGenerationRef.current === generation) {
         setEffectiveConfig(cfg);
         setOverrideStatus(status);
       }
     } catch (err) {
-      if (isMountedRef.current) setEffectiveConfig({ error: String(err) });
+      if (isMountedRef.current && effectiveConfigGenerationRef.current === generation) {
+        setEffectiveConfig({ error: String(err) });
+      }
     } finally {
-      if (isMountedRef.current) setEffectiveConfigLoading(false);
+      if (isMountedRef.current && effectiveConfigGenerationRef.current === generation) {
+        setEffectiveConfigLoading(false);
+      }
     }
   };
 
@@ -246,17 +302,93 @@ export function Go2rtcTab({ settings, setSettings, handleInputChange, canModifyS
     return null;
   };
 
+  const getTopLevelYamlKeys = (yaml: string): { keys: Set<string>; error: string | null } => {
+    const doc = parseDocument(yaml);
+    if (doc.errors.length > 0) {
+      return { keys: new Set<string>(), error: doc.errors[0]?.message || 'Invalid YAML' };
+    }
+
+    const keys = new Set<string>();
+    const contents = doc.contents;
+    if (contents && !isMap(contents)) {
+      return { keys, error: 'Top-level YAML must be a mapping' };
+    }
+    if (isMap(contents)) {
+      for (const item of contents.items) {
+        const keyNode = item.key;
+        if (!isScalar(keyNode) || typeof keyNode.value !== 'string') {
+          return { keys: new Set<string>(), error: 'Top-level YAML keys must be strings' };
+        }
+        const key = keyNode.value;
+        if (key) keys.add(key);
+      }
+    }
+
+    return { keys, error: null };
+  };
+
   const handleInsertPreset = (e: Event) => {
     const idx = parseInt((e.target as HTMLSelectElement).value, 10);
     (e.target as HTMLSelectElement).value = '';
     if (Number.isNaN(idx) || idx < 0 || idx >= OVERRIDE_PRESETS.length) return;
     const preset = OVERRIDE_PRESETS[idx];
-    setSettings(prev => {
-      const cur = prev.go2rtcConfigOverride || '';
-      const sep = (cur && !cur.endsWith('\n')) ? '\n' : '';
-      return { ...prev, go2rtcConfigOverride: cur + sep + preset!.yaml };
-    });
-    setOverrideValidation(null);
+
+    const cur = settings.go2rtcConfigOverride || '';
+    const existingParsed = getTopLevelYamlKeys(cur);
+    if (existingParsed.error) {
+      invalidateOverrideValidation();
+      setOverrideValidation({
+        valid: false,
+        error: {
+          message: `Cannot insert preset because the current override YAML is invalid: ${existingParsed.error}`,
+        },
+      });
+      return;
+    }
+
+    const presetParsed = getTopLevelYamlKeys(preset!.yaml);
+    if (presetParsed.error) {
+      invalidateOverrideValidation();
+      setOverrideValidation({
+        valid: false,
+        error: {
+          message: `Cannot insert preset because the preset YAML is invalid: ${presetParsed.error}`,
+        },
+      });
+      return;
+    }
+
+    const conflicts = Array.from(presetParsed.keys).filter(k => existingParsed.keys.has(k));
+    if (conflicts.length > 0) {
+      invalidateOverrideValidation(false);
+      setOverrideValidation(prev => presetConflictValidation(prev, conflicts));
+      return;
+    }
+
+    let mergedYaml: string;
+    try {
+      let currentDoc = parseDocument(cur);
+      const presetDoc = parseDocument(preset!.yaml);
+      if (currentDoc.errors.length || presetDoc.errors.length) throw new Error('YAML parsing failed');
+      const presetRoot = presetDoc.contents;
+      if (!isMap(presetRoot)) throw new Error('Preset root is not a mapping');
+      if (currentDoc.contents == null) {
+        currentDoc.contents = parseDocument('{}').contents;
+      }
+      const currentRoot = currentDoc.contents;
+      if (!isMap(currentRoot)) throw new Error('Current override root is not a mapping');
+      currentRoot.items.push(...presetRoot.items);
+      mergedYaml = currentDoc.toString();
+    } catch (error) {
+      invalidateOverrideValidation();
+      setOverrideValidation({
+        valid: false,
+        error: { message: `Cannot insert preset: ${error instanceof Error ? error.message : 'YAML merge failed'}.` },
+      });
+      return;
+    }
+    setSettings(prev => ({ ...prev, go2rtcConfigOverride: mergedYaml }));
+    invalidateOverrideValidation();
   };
 
   return (
@@ -466,7 +598,7 @@ export function Go2rtcTab({ settings, setSettings, handleInputChange, canModifyS
               <label for="setting-go2rtc-config-override" class="font-medium pt-2">
                 {t('settings.go2rtcConfigOverride')}
               </label>
-              <div class="col-span-2 space-y-2">
+              <div class="col-span-2 min-w-0 space-y-2">
                 {/* T14/T4b — quarantine banner */}
                 {settings.go2rtcOverrideDisabledReason ? (
                   <div class="p-3 border border-yellow-500 bg-yellow-50 dark:bg-yellow-900/20 rounded text-sm">
@@ -480,12 +612,13 @@ export function Go2rtcTab({ settings, setSettings, handleInputChange, canModifyS
                       <button
                         type="button"
                         class="mt-2 text-xs underline text-yellow-900 dark:text-yellow-100"
+                        disabled={!canModifySettings}
                         onClick={() => {
                           setSettings(prev => ({
                             ...prev,
                             go2rtcConfigOverride: prev.go2rtcOverrideQuarantined as string,
                           }));
-                          setOverrideValidation(null);
+                          invalidateOverrideValidation();
                         }}
                       >
                         {t('settings.go2rtcRestoreQuarantined')}
@@ -498,21 +631,35 @@ export function Go2rtcTab({ settings, setSettings, handleInputChange, canModifyS
                 <textarea
                   id="setting-go2rtc-config-override"
                   name="go2rtcConfigOverride"
-                  class={`p-2 border rounded bg-background text-foreground w-full max-w-md font-mono text-sm disabled:opacity-60 disabled:cursor-not-allowed ${overrideValidation && overrideValidation.valid === false && overrideValidation.error ? 'border-red-500' : 'border-input'}`}
+                  class={`p-2 border rounded bg-background text-foreground w-full font-mono text-sm overflow-x-auto whitespace-pre disabled:opacity-60 disabled:cursor-not-allowed ${overrideTooLarge || (overrideValidation && overrideValidation.valid === false && overrideValidation.error) ? 'border-red-500' : 'border-input'}`}
                   rows={8}
+                  spellcheck={false}
+                  autocomplete="off"
+                  autocapitalize="off"
+                  autocorrect="off"
+                  wrap="off"
                   value={settings.go2rtcConfigOverride}
-                  onChange={handleOverrideChange}
+                  onInput={handleOverrideChange}
                   onBlur={handleOverrideBlur}
                   disabled={!canModifySettings}
-                  maxLength={GO2RTC_OVERRIDE_MAX_BYTES}
+                  aria-invalid={overrideTooLarge || !!(overrideValidation && overrideValidation.valid === false && overrideValidation.error)}
+                  aria-describedby={[
+                    overrideTooLarge ? 'go2rtc-config-override-size-error' : '',
+                    overrideValidation && overrideValidation.valid === false && overrideValidation.error ? 'go2rtc-config-override-error' : '',
+                  ].filter(Boolean).join(' ') || undefined}
                   placeholder={"ffmpeg:\n  h264_hw: \"-codec:v h264_v4l2m2m\"\n\nlog:\n  level: trace"}
                 />
 
                 {/* Size indicator */}
-                <div class="flex items-center justify-between text-xs text-muted-foreground max-w-md">
-                  <span>
-                    {formatBytes(utf8ByteLength(settings.go2rtcConfigOverride))} / {formatBytes(GO2RTC_OVERRIDE_MAX_BYTES)}
+                <div class="flex items-center justify-between text-xs text-muted-foreground">
+                  <span class={overrideTooLarge ? 'text-red-600 dark:text-red-400' : ''}>
+                    {formatBytes(overrideBytes)} / {formatBytes(GO2RTC_OVERRIDE_MAX_BYTES)}
                     {overrideValidating ? t('settings.go2rtcValidating') : null}
+                    {overrideTooLarge ? (
+                      <span id="go2rtc-config-override-size-error" class="ms-2 text-red-600 dark:text-red-400">
+                        {t('settings.go2rtcOverrideTooLarge')}
+                      </span>
+                    ) : null}
                   </span>
                   {overrideValidation && overrideValidation.libyaml_available === false ? (
                     <span class="text-yellow-700 dark:text-yellow-300">{t('settings.go2rtcValidationSkipped')}</span>
@@ -521,17 +668,24 @@ export function Go2rtcTab({ settings, setSettings, handleInputChange, canModifyS
 
                 {/* Inline error */}
                 {overrideValidation && overrideValidation.valid === false && overrideValidation.error ? (
-                  <div class="p-2 border border-red-500 bg-red-50 dark:bg-red-900/20 rounded text-sm text-red-800 dark:text-red-200 max-w-md">
-                    <div class="font-medium">
-                      {t('settings.go2rtcErrorPosition', { line: overrideValidation.error.line || '?', column: overrideValidation.error.column || '?' })}
-                    </div>
+                  <div
+                    id="go2rtc-config-override-error"
+                    role="alert"
+                    aria-live="assertive"
+                    class="p-2 border border-red-500 bg-red-50 dark:bg-red-900/20 rounded text-sm text-red-800 dark:text-red-200"
+                  >
+                    {overrideValidation.error.line || overrideValidation.error.column ? (
+                      <div class="font-medium">
+                        {t('settings.go2rtcErrorPosition', { line: overrideValidation.error.line || '?', column: overrideValidation.error.column || '?' })}
+                      </div>
+                    ) : null}
                     <div class="text-xs mt-1 whitespace-pre-wrap">{overrideValidation.error.message}</div>
                   </div>
                 ) : null}
 
                 {/* Inline warnings */}
                 {overrideValidation && Array.isArray(overrideValidation.warnings) && overrideValidation.warnings.length > 0 ? (
-                  <ul class="text-xs text-yellow-800 dark:text-yellow-200 list-disc ms-5 max-w-md">
+                  <ul class="text-xs text-yellow-800 dark:text-yellow-200 list-disc ms-5">
                     {overrideValidation.warnings.map((w, i) => (
                       <li key={i}>{w}</li>
                     ))}
@@ -539,7 +693,7 @@ export function Go2rtcTab({ settings, setSettings, handleInputChange, canModifyS
                 ) : null}
 
                 {/* Action row */}
-                <div class="flex flex-wrap items-center gap-2 max-w-md">
+                <div class="flex flex-wrap items-center gap-2">
                   <button
                     type="button"
                     class="px-2 py-1 text-xs border border-input rounded hover:bg-muted disabled:opacity-60"
@@ -552,6 +706,7 @@ export function Go2rtcTab({ settings, setSettings, handleInputChange, canModifyS
                     class="px-2 py-1 text-xs border border-input rounded bg-background disabled:opacity-60"
                     value=""
                     disabled={!canModifySettings}
+                    aria-label={t('settings.go2rtcLoadExample')}
                     onChange={handleInsertPreset}
                   >
                     <option value="">{t('settings.go2rtcLoadExample')}</option>
@@ -562,7 +717,7 @@ export function Go2rtcTab({ settings, setSettings, handleInputChange, canModifyS
                 </div>
 
                 {/* Supported-sections collapsible */}
-                <details class="text-xs text-muted-foreground max-w-md">
+                <details class="text-xs text-muted-foreground">
                   <summary class="cursor-pointer hover:text-foreground">{t('settings.go2rtcSupportedSections')}</summary>
                   <ul class="mt-2 space-y-1">
                     {KNOWN_GO2RTC_SECTIONS.map(([k, desc]) => (
@@ -575,11 +730,20 @@ export function Go2rtcTab({ settings, setSettings, handleInputChange, canModifyS
 
                 {/* Effective-config modal */}
                 {effectiveConfigOpen ? (
-                  <div role="presentation" class="app-modal-overlay fixed inset-0 flex items-center justify-center bg-black/50" onClick={() => setEffectiveConfigOpen(false)}>
-                    <div role="presentation" class="bg-card text-card-foreground rounded-lg shadow-lg max-w-4xl w-full max-h-[80vh] overflow-auto p-4" onClick={(e) => e.stopPropagation()}>
+                  <div role="presentation" class="app-modal-overlay fixed inset-0 flex items-center justify-center bg-black/50" onClick={(e) => {
+                    if (e.target === e.currentTarget) setEffectiveConfigOpen(false);
+                  }}>
+                    <div
+                      ref={effectiveConfigDialogRef}
+                      role="dialog"
+                      aria-modal="true"
+                      aria-labelledby="go2rtc-effective-config-title"
+                      tabIndex={-1}
+                      class="bg-card text-card-foreground rounded-lg shadow-lg max-w-4xl w-full max-h-[80vh] overflow-auto p-4"
+                    >
                       <div class="flex items-center justify-between mb-3 pb-2 border-b">
-                        <h3 class="font-semibold">{t('settings.go2rtcEffectiveConfig')}</h3>
-                        <button type="button" class="text-sm underline" onClick={() => setEffectiveConfigOpen(false)}>{t('common.close')}</button>
+                        <h3 id="go2rtc-effective-config-title" class="font-semibold">{t('settings.go2rtcEffectiveConfig')}</h3>
+                        <button ref={effectiveConfigCloseButtonRef} type="button" class="text-sm underline" onClick={() => setEffectiveConfigOpen(false)}>{t('common.close')}</button>
                       </div>
                       {effectiveConfigLoading ? (
                         <div class="text-sm text-muted-foreground">{t('settings.go2rtcLoading')}</div>
@@ -616,11 +780,27 @@ export function Go2rtcTab({ settings, setSettings, handleInputChange, canModifyS
                           <div class="grid grid-cols-1 md:grid-cols-2 gap-3">
                             <div>
                               <div class="text-xs font-medium mb-1">{t('settings.go2rtcBaseConfig')}</div>
-                              <pre class="text-xs font-mono p-2 border border-input bg-muted rounded overflow-auto max-h-96 whitespace-pre-wrap">{effectiveConfig.base || t('settings.go2rtcEmpty')}</pre>
+                              <div
+                                role="textbox"
+                                aria-readonly="true"
+                                tabIndex={0}
+                                aria-label={t('settings.go2rtcBaseConfig')}
+                                class="text-xs font-mono p-2 border border-input bg-muted rounded overflow-auto max-h-96 whitespace-pre-wrap"
+                              >
+                                {effectiveConfig.base || t('settings.go2rtcEmpty')}
+                              </div>
                             </div>
                             <div>
-                              <div class="text-xs font-medium mb-1">override.yaml</div>
-                              <pre class="text-xs font-mono p-2 border border-input bg-muted rounded overflow-auto max-h-96 whitespace-pre-wrap">{effectiveConfig.override || t('settings.go2rtcNone')}</pre>
+                              <div class="text-xs font-medium mb-1">{t('settings.go2rtcOverrideFile')}</div>
+                              <div
+                                role="textbox"
+                                aria-readonly="true"
+                                tabIndex={0}
+                                aria-label={t('settings.go2rtcOverrideFile')}
+                                class="text-xs font-mono p-2 border border-input bg-muted rounded overflow-auto max-h-96 whitespace-pre-wrap"
+                              >
+                                {effectiveConfig.override || t('settings.go2rtcNone')}
+                              </div>
                             </div>
                           </div>
                         </div>

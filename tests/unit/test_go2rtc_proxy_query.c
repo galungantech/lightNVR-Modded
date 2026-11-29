@@ -7,17 +7,42 @@
 /* Exercise the private cache invariants as well as the public query API. */
 #include "../../src/web/api_handlers_go2rtc_proxy.c"
 
+static bool g_test_db_initialized = false;
+static bool g_test_temp_path_active = false;
+static char g_test_temp_path[256];
+
 void setUp(void) {
     load_default_config(&g_config);
     memset(g_hls_sessions, 0, sizeof(g_hls_sessions));
+    g_test_db_initialized = false;
+    g_test_temp_path_active = false;
+    g_test_temp_path[0] = '\0';
 }
-void tearDown(void) {}
+void tearDown(void) {
+    if (g_test_db_initialized) {
+        shutdown_database();
+        g_test_db_initialized = false;
+    }
+    if (g_test_temp_path_active) {
+        unlink(g_test_temp_path);
+        g_test_temp_path_active = false;
+        g_test_temp_path[0] = '\0';
+    }
+}
 
 static void request_for(http_request_t *req, const char *path, const char *query) {
     http_request_init(req);
     strcpy(req->path, path);
     strcpy(req->query_string, query);
     strcpy(req->method_str, "GET");
+}
+
+static hls_session_auth_t *session_for(const char *id) {
+    for (int i = 0; i < HLS_SESSION_CACHE_CAPACITY; i++) {
+        if (g_hls_sessions[i].occupied && !strcmp(g_hls_sessions[i].session_id, id))
+            return &g_hls_sessions[i];
+    }
+    return NULL;
 }
 
 void test_encoded_sources_are_decoded_before_length_checks_and_canonicalized(void) {
@@ -33,7 +58,9 @@ void test_encoded_sources_are_decoded_before_length_checks_and_canonicalized(voi
         TEST_ASSERT_TRUE(go2rtc_proxy_parse_source(&req, name, sizeof(name)));
         TEST_ASSERT_EQUAL_STRING(expected, name);
         TEST_ASSERT_TRUE(go2rtc_proxy_build_url(&req, url, sizeof(url)));
-        TEST_ASSERT_EQUAL_STRING(expected, strstr(url, "?src=") + 5);
+        const char *src_param = strstr(url, "?src=");
+        TEST_ASSERT_NOT_NULL(src_param);
+        TEST_ASSERT_EQUAL_STRING(expected, src_param + 5);
         strcat(req.query_string, "b");
         TEST_ASSERT_FALSE(go2rtc_proxy_parse_source(&req, name, sizeof(name)));
         TEST_ASSERT_FALSE(go2rtc_proxy_build_url(&req, url, sizeof(url)));
@@ -50,7 +77,7 @@ void test_playback_queries_reject_duplicates_aliases_and_malformed_encoding(void
     const char *queries[] = {"src=cam&src=other", "src=cam&%73rc=other", "s%72c=cam",
         "src=cam&dst=other", "src=cam&name=other", "src=cam;src=other", "src=cam#other",
         "src=cam%00other", "src=cam%0a", "src=cam%", "src=cam%2", "src=cam%GG",
-        "src=cam&", "src=cam&&video", "src=", ""};
+        "src=cam&", "src=cam&&video", "&src=cam", "src=cam&=value", "src=", ""};
     const char *paths[] = {"/go2rtc/api/ws", "/go2rtc/api/webrtc",
                           "/go2rtc/api/frame.jpeg", "/go2rtc/api/stream.m3u8"};
     http_request_t req;
@@ -129,7 +156,10 @@ void test_expired_hls_substream_session_rechecks_the_parent_camera(void) {
     int fd = mkstemp(path);
     TEST_ASSERT_GREATER_OR_EQUAL_INT(0, fd);
     close(fd);
+    strcpy(g_test_temp_path, path);
+    g_test_temp_path_active = true;
     TEST_ASSERT_EQUAL_INT(0, init_database(path));
+    g_test_db_initialized = true;
     g_config.web_auth_enabled = false;
     stream_config_t camera = {0};
     strcpy(camera.name, "renew-camera");
@@ -141,16 +171,31 @@ void test_expired_hls_substream_session_rechecks_the_parent_camera(void) {
     strcpy(req.client_ip, "192.0.2.99");
     char fingerprint[65];
     TEST_ASSERT_EQUAL_INT(0, httpd_request_auth_fingerprint(&req, fingerprint));
+
     cache_hls_session("renew-session", fingerprint, "renew-camera_sub");
-    g_hls_sessions[0].authorized_until = 0;
+    hls_session_auth_t *entry = session_for("renew-session");
+    TEST_ASSERT_NOT_NULL(entry);
+    entry->authorized_until = 0;
     http_response_t res;
     http_response_init(&res);
     bool allowed = go2rtc_proxy_authorize_request(&req, &res);
     http_response_free(&res);
-    shutdown_database();
-    unlink(path);
     TEST_ASSERT_TRUE(allowed);
-    TEST_ASSERT_GREATER_THAN_INT64(0, g_hls_sessions[0].authorized_until);
+    TEST_ASSERT_GREATER_THAN_INT64(0, entry->authorized_until);
+
+    /* A missing parent cannot renew an expired managed-substream session. */
+    cache_hls_session("renew-session-missing", fingerprint, "missing-camera_sub");
+    entry = session_for("renew-session-missing");
+    TEST_ASSERT_NOT_NULL(entry);
+    entry->authorized_until = 0;
+    request_for(&req, "/go2rtc/api/hls/segment.m4s", "id=renew-session-missing&n=1");
+    strcpy(req.client_ip, "192.0.2.99");
+    http_response_init(&res);
+    allowed = go2rtc_proxy_authorize_request(&req, &res);
+    http_response_free(&res);
+    TEST_ASSERT_FALSE(allowed);
+    TEST_ASSERT_EQUAL_INT64(0, entry->authorized_until);
+
 }
 
 int main(void) {

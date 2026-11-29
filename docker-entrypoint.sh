@@ -69,14 +69,18 @@ check_volume_permissions() {
     # bounded by camera count, not by recording file count (see #368).
     for parent in "$recordings" "$recordings/mp4"; do
         [ -d "$parent" ] || continue
-        unwritable=$(find "$parent" -mindepth 1 -maxdepth 1 -type d \
-            ! -path "$recordings/mp4" ! -writable 2>/dev/null)
-        if [ -n "$unwritable" ]; then
-            count=$(printf '%s\n' "$unwritable" | wc -l)
-            report_unwritable "$(printf '%s\n' "$unwritable" | head -n 1)"
-            if [ "$count" -gt 1 ]; then
-                log_error "...and $((count - 1)) more camera directories under $parent"
+        if unwritable=$(find "$parent" -mindepth 1 -maxdepth 1 -type d \
+            ! -path "$recordings/mp4" \( ! -writable -o ! -executable \) 2>/dev/null); then
+            if [ -n "$unwritable" ]; then
+                count=$(printf '%s\n' "$unwritable" | wc -l)
+                report_unwritable "$(printf '%s\n' "$unwritable" | head -n 1)"
+                if [ "$count" -gt 1 ]; then
+                    log_error "...and $((count - 1)) more camera directories under $parent"
+                fi
             fi
+        else
+            log_error "Could not scan camera directories under $parent"
+            permission_errors=$((permission_errors + 1))
         fi
     done
 
@@ -145,7 +149,18 @@ init_config() {
     # Create default config if it doesn't exist
     if [ ! -f /etc/lightnvr/lightnvr.ini ]; then
         log_info "Creating default configuration file..."
-        cat > /etc/lightnvr/lightnvr.ini << 'EOF'
+        resolved_max_streams=${MAX_STREAMS:-32}
+        case "$resolved_max_streams" in
+            *[!0-9]*|'') resolved_max_streams=32 ;;
+            *)
+                if [ "${#resolved_max_streams}" -gt 4 ] ||
+                   [ "$resolved_max_streams" -lt 1 ] ||
+                   [ "$resolved_max_streams" -gt 1024 ]; then
+                    resolved_max_streams=32
+                fi
+                ;;
+        esac
+        cat > /etc/lightnvr/lightnvr.ini << EOF
 ; LightNVR Configuration File (INI format)
 
 [general]
@@ -205,7 +220,7 @@ password = admin
 
 [streams]
 ; max_streams: runtime stream slot limit (default 32, ceiling 1024). Requires restart.
-max_streams = ${MAX_STREAMS:-32}
+max_streams = ${resolved_max_streams}
 
 [models]
 path = /var/lib/lightnvr/data/models
@@ -267,6 +282,12 @@ EOF
         log_info "Default configuration created at /etc/lightnvr/lightnvr.ini"
     else
         log_info "Configuration file already exists at /etc/lightnvr/lightnvr.ini"
+        # Existing config is operator-owned. Do not silently switch paths or
+        # create an empty database; tell the operator when it still references
+        # locations outside the persistent /data volume.
+        if grep -Eq '^[[:space:]]*(path|mp4_path)[[:space:]]*=[[:space:]]*/var/lib/lightnvr/(lightnvr\.db|recordings|models)([[:space:]/;#]|$)' /etc/lightnvr/lightnvr.ini; then
+            log_warn "Existing lightnvr.ini references legacy data paths outside /var/lib/lightnvr/data. Back up and migrate the data before changing paths; see docs/DOCKER.md#data-paths-in-existing-installations"
+        fi
     fi
     
     # Always regenerate go2rtc.yaml fresh at startup to avoid stale/corrupted
@@ -420,9 +441,8 @@ chown_volumes() {
         -exec chown -h "$1:$2" {} + &&
     find "$data" -path "$data/recordings" -prune -o $mismatch \
         -exec chown -h "$1:$2" {} + &&
-    # Recordings: directories only, so startup does not walk every segment
-    # (#368). Old root-owned segments stay readable and, in a writable
-    # directory, deletable by retention.
+    # Recordings: include nested camera/date directories so existing paths
+    # remain writable after migration. Files keep their original ownership.
     find "$data/recordings" -type d $mismatch -exec chown -h "$1:$2" {} +
 }
 
@@ -442,7 +462,14 @@ if [ "$(id -u)" = "0" ]; then
     runtime_gid="${PGID:-10001}"
     for id_value in "$runtime_uid" "$runtime_gid"; do
         case "$id_value" in
-            ''|*[!0-9]*|0)
+            ''|*[!0-9]*)
+                log_error "PUID and PGID must be non-zero numeric IDs; LightNVR does not run as root"
+                exit 1
+                ;;
+        esac
+        case "$id_value" in
+            *[1-9]*) ;;
+            *)
                 log_error "PUID and PGID must be non-zero numeric IDs; LightNVR does not run as root"
                 exit 1
                 ;;
@@ -463,7 +490,14 @@ if [ "$(id -u)" = "0" ]; then
 fi
 
 # Handle signals properly for graceful shutdown
-trap 'log_info "Received shutdown signal, stopping services..."; kill -TERM $PID 2>/dev/null || true; exit 0' TERM INT
+trap '
+    log_info "Received shutdown signal, stopping services..."
+    if [ -n "${PID:-}" ] && kill -0 "$PID" 2>/dev/null; then
+        kill -TERM "$PID" 2>/dev/null || true
+        wait "$PID" 2>/dev/null || true
+    fi
+    exit 0
+' TERM INT
 
 # Initialize configuration
 init_config

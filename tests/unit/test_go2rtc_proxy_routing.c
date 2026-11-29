@@ -216,6 +216,9 @@ void test_raw_static_file_traversal_is_rejected_outside_go2rtc(void) {
     // traversal: a path that would otherwise concatenate past web_root is
     // refused before static_file_resolve_handler can resolve it.
     const char *paths[] = {
+        "/../private.txt",
+        "/assets/../../private.txt",
+        "/..%2fprivate.txt",
         "/../../private.txt",
         "/assets/../../../private.txt",
         "/././private.txt",
@@ -234,37 +237,59 @@ void test_raw_static_file_traversal_is_rejected_outside_go2rtc(void) {
 }
 
 void test_raw_go2rtc_requests_enforce_methods_before_static_fallback(void) {
-    const char *paths[] = {
-        "/go2rtc/api/streams", "/go2rtc/api/reload",
-        "/go2rtc/api/stream.m3u8", "/go2rtc/api/frame.jpeg",
-        "/go2rtc/api/hls/segment.ts", "/go2rtc/api/webrtc"
+    struct route_case {
+        const char *path;
+        const char *allowed;
+    };
+    const struct route_case cases[] = {
+        {"/go2rtc/api/streams", "GET"},
+        {"/go2rtc/api/reload", "POST"},
+        {"/go2rtc/api/stream.m3u8", "GET"},
+        {"/go2rtc/api/frame.jpeg", "GET"},
+        {"/go2rtc/api/hls/segment.ts", "GET"},
+        {"/go2rtc/api/webrtc", "POST"}
     };
     const char *methods[] = {"GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"};
-    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
-        const char *allowed = i == 1 || i == 5 ? "POST" : "GET";
+    for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
+        const char *allowed = cases[i].allowed;
         for (size_t j = 0; j < sizeof(methods) / sizeof(methods[0]); j++) {
             if (strcmp(methods[j], allowed) == 0) continue;
             char response[4096], allow_header[32];
-            snprintf(allow_header, sizeof(allow_header), "Allow: %s\r\n", allowed);
-            TEST_ASSERT_EQUAL_INT_MESSAGE(405, raw_request(methods[j], paths[i], response), paths[i]);
+            bool preflight = strcmp(methods[j], "OPTIONS") == 0;
+            snprintf(allow_header, sizeof(allow_header), "Allow: %s%s\r\n",
+                     allowed, preflight ? ", OPTIONS" : "");
+            TEST_ASSERT_EQUAL_INT_MESSAGE(preflight ? 204 : 405,
+                                          raw_request(methods[j], cases[i].path, response), cases[i].path);
             TEST_ASSERT_NOT_NULL(strstr(response, allow_header));
         }
     }
     assert_no_upstream_contact();
 }
 
-void test_webrtc_signaling_requires_authentication_before_upstream(void) {
-    char response[4096];
-    TEST_ASSERT_EQUAL_INT(401, raw_request("POST", "/go2rtc/api/webrtc?src=cam_a", response));
+void test_raw_go2rtc_allowed_methods_reach_authorization(void) {
+    const char *paths[] = {
+        "/go2rtc/api/streams?src=cam_a",
+        "/go2rtc/api/reload",
+        "/go2rtc/api/stream.m3u8?src=cam_a",
+        "/go2rtc/api/frame.jpeg?src=cam_a",
+        "/go2rtc/api/hls/segment.ts?id=test_session",
+        "/go2rtc/api/webrtc?src=cam_a"
+    };
+    for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
+        const char *allowed = i == 1 || i == 5 ? "POST" : "GET";
+        char response[4096];
+        TEST_ASSERT_EQUAL_INT_MESSAGE(401, raw_request(allowed, paths[i], response), paths[i]);
+    }
     assert_no_upstream_contact();
 }
 
+
 int main(void) {
     UNITY_BEGIN();
-    RUN_TEST(test_webrtc_signaling_requires_authentication_before_upstream);
     RUN_TEST(test_normal_static_files_still_work_outside_the_go2rtc_namespace);
     RUN_TEST(test_raw_go2rtc_traversal_never_falls_through_to_static_files);
     RUN_TEST(test_raw_static_file_traversal_is_rejected_outside_go2rtc);
     RUN_TEST(test_raw_go2rtc_requests_enforce_methods_before_static_fallback);
+    RUN_TEST(test_raw_go2rtc_allowed_methods_reach_authorization);
     return UNITY_END();
 }

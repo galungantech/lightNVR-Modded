@@ -51,6 +51,55 @@ static int on_message_complete(llhttp_t *parser);
 
 #define HTTP_COMPRESSION_MIN_BYTES 1024
 
+static bool parse_http_qvalue(const char *value, double *out_quality) {
+    if (!value || !*value) return false;
+
+    const char *p = value;
+    if (*p == '0') {
+        p++;
+        if (*p == '\0') {
+            *out_quality = 0.0;
+            return true;
+        }
+        if (*p != '.') return false;
+        p++;
+        int digits = 0;
+        while (*p >= '0' && *p <= '9' && digits < 3) {
+            p++;
+            digits++;
+        }
+        if (*p != '\0') return false;
+        unsigned int thousandths = 0;
+        unsigned int place = 100;
+        for (const char *digit = value + 2; digit < p; digit++, place /= 10) {
+            thousandths += (unsigned int)(*digit - '0') * place;
+        }
+        *out_quality = (double)thousandths / 1000.0;
+        return true;
+    }
+
+    if (*p == '1') {
+        p++;
+        if (*p == '\0') {
+            *out_quality = 1.0;
+            return true;
+        }
+        if (*p != '.') return false;
+        p++;
+        int digits = 0;
+        while (*p >= '0' && *p <= '9' && digits < 3) {
+            if (*p != '0') return false;
+            p++;
+            digits++;
+        }
+        if (*p != '\0') return false;
+        *out_quality = 1.0;
+        return true;
+    }
+
+    return false;
+}
+
 static bool request_accepts_gzip(const http_request_t *request) {
     const char *header = http_request_get_header(request, "Accept-Encoding");
     if (!header) return false;
@@ -74,10 +123,13 @@ static bool request_accepts_gzip(const http_request_t *request) {
             if (next) *next++ = '\0';
             while (*parameter == ' ' || *parameter == '\t') parameter++;
             if (strncasecmp(parameter, "q=", 2) == 0) {
-                char *quality_end = NULL;
-                quality = strtod(parameter + 2, &quality_end);
-                if (quality_end == parameter + 2 || quality < 0.0 ||
-                    quality > 1.0) {
+                char *quality_value = parameter + 2;
+                char *quality_end = quality_value + strlen(quality_value);
+                while (quality_end > quality_value &&
+                       (quality_end[-1] == ' ' || quality_end[-1] == '\t')) {
+                    *--quality_end = '\0';
+                }
+                if (!parse_http_qvalue(quality_value, &quality)) {
                     quality = 0.0;
                 }
             }
@@ -108,13 +160,20 @@ static bool response_has_header(const http_response_t *response,
 
 static void maybe_compress_response(const http_request_t *request,
                                     http_response_t *response) {
-    if (!g_config.web_compression_enabled || !request_accepts_gzip(request) ||
-        !response || !response->body ||
+    if (!g_config.web_compression_enabled || !response || !response->body ||
         response->body_length < HTTP_COMPRESSION_MIN_BYTES ||
         !response_content_is_compressible(response->content_type) ||
         response_has_header(response, "Content-Encoding") ||
         response->status_code == 204 || response->status_code == 206 ||
-        response->status_code == 304 || request->method == HTTP_METHOD_HEAD) {
+        response->status_code == 304) {
+        return;
+    }
+
+    // A separate Vary field is valid even when another field already names
+    // Origin or another request header; caches combine the field values.
+    http_response_add_header(response, "Vary", "Accept-Encoding");
+
+    if (!request_accepts_gzip(request)) {
         return;
     }
 
@@ -146,7 +205,6 @@ static void maybe_compress_response(const http_request_t *request,
     response->body_length = compressed_length;
     response->body_allocated = true;
     http_response_add_header(response, "Content-Encoding", "gzip");
-    http_response_add_header(response, "Vary", "Accept-Encoding");
 }
 
 /**
@@ -200,6 +258,9 @@ libuv_connection_t *libuv_connection_create(libuv_server_t *server) {
     http_response_init(&conn->response);
     
     conn->keep_alive = true;  // HTTP/1.1 default
+    conn->server_next = server->connections;
+    if (server->connections) server->connections->server_prev = conn;
+    server->connections = conn;
     
     return conn;
 }
@@ -218,6 +279,10 @@ void libuv_connection_reset(libuv_connection_t *conn) {
     recording_archive_disconnected(conn);
     http_response_free(&conn->response);
 
+    // The body is assembled separately from the receive buffer because
+    // chunk framing may separate successive on_body callbacks.
+    safe_free(conn->request.body);
+    conn->body_capacity = 0;
     // Reset request/response
     http_request_init(&conn->request);
     http_response_init(&conn->response);
@@ -230,10 +295,15 @@ void libuv_connection_reset(libuv_connection_t *conn) {
     conn->current_header_field[0] = '\0';
     conn->current_header_field_len = 0;
 
-    // Reset buffer usage (but keep the buffer) and body-position tracking.
+    size_t unread = conn->unread_bytes;
+    if (unread > 0 && unread <= conn->recv_buffer_used) {
+        memmove(conn->recv_buffer,
+                conn->recv_buffer + conn->recv_buffer_used - unread, unread);
+    } else {
+        unread = 0;
+    }
     conn->recv_buffer_used = 0;
-    conn->body_offset      = 0;
-    conn->body_present     = false;
+    conn->unread_bytes = 0;
 
     // Reset thread pool offloading state
     conn->handler_on_worker = false;
@@ -250,6 +320,10 @@ void libuv_connection_reset(libuv_connection_t *conn) {
     // to the thread pool. We must restart it for the next request.
     if (!uv_is_closing((uv_handle_t *)&conn->handle)) {
         libuv_connection_read_start(conn, libuv_alloc_cb, libuv_read_cb);
+        if (unread > 0) {
+            uv_buf_t pending = uv_buf_init(conn->recv_buffer, (unsigned int)unread);
+            libuv_read_cb((uv_stream_t *)&conn->handle, (ssize_t)unread, &pending);
+        }
     }
 }
 
@@ -272,10 +346,16 @@ void libuv_connection_close(libuv_connection_t *conn) {
  */
 void libuv_connection_destroy(libuv_connection_t *conn) {
     if (!conn) return;
+
+    if (conn->server_prev) conn->server_prev->server_next = conn->server_next;
+    else if (conn->server && conn->server->connections == conn)
+        conn->server->connections = conn->server_next;
+    if (conn->server_next) conn->server_next->server_prev = conn->server_prev;
     
     go2rtc_websocket_disconnected(conn);
     recording_archive_disconnected(conn);
     http_response_free(&conn->response);
+    safe_free(conn->request.body);
     libuv_tls_session_free(conn);
     
     if (conn->recv_buffer) {
@@ -291,12 +371,15 @@ void libuv_connection_destroy(libuv_connection_t *conn) {
 void libuv_close_cb(uv_handle_t *handle) {
     libuv_connection_t *conn = (libuv_connection_t *)handle->data;
     if (conn) {
-        log_debug("libuv_close_cb: Connection closed after %d requests", 
+        log_debug("libuv_close_cb: Connection closed after %d requests",
                   conn->requests_handled);
         conn->close_completed = true;
-        /* A queued handler owns the request, response and receive buffer until
-         * its after-work callback. Closing TCP does not end that ownership. */
-        if (!conn->handler_on_worker) libuv_connection_destroy(conn);
+        /* A queued handler or asynchronous response may still reference the
+         * connection after its TCP handle closes. Its completion callback
+         * releases the connection once those references have drained. */
+        if (!conn->handler_on_worker && !conn->async_response_pending &&
+            conn->file_serve_refs == 0)
+            libuv_connection_destroy(conn);
     }
 }
 
@@ -369,6 +452,17 @@ void libuv_read_cb(uv_stream_t *stream, ssize_t nread, const uv_buf_t *buf) {
         // pipelined data while the handler runs concurrently on a worker thread.
         // The parser will be resumed when the connection is reset for keep-alive.
         if (err == HPE_PAUSED) {
+            const char *next = llhttp_get_error_pos(&conn->parser);
+            conn->unread_bytes = 0;
+            if (next && next >= buf->base && next <= buf->base + nread) {
+                conn->unread_bytes = (size_t)(buf->base + nread - next);
+            }
+            // Move the unread tail before shrinking the used length; reset
+            // and the next parser pass both read from recv_buffer's start.
+            if (conn->unread_bytes > 0) {
+                memmove(conn->recv_buffer, next, conn->unread_bytes);
+            }
+            conn->recv_buffer_used = conn->unread_bytes;
             return;
         }
 
@@ -389,6 +483,10 @@ void libuv_read_cb(uv_stream_t *stream, ssize_t nread, const uv_buf_t *buf) {
         libuv_send_response_ex(conn, &conn->response, WRITE_ACTION_CLOSE);
         return;
     }
+
+    // All bytes from this read were consumed by llhttp.
+    conn->unread_bytes = 0;
+    conn->recv_buffer_used = 0;
 
     // If message is complete, it's handled in on_message_complete callback
 }
@@ -572,36 +670,40 @@ static int on_headers_complete(llhttp_t *parser) {
     return 0;
 }
 
-/**
- * @brief Body callback - accumulate request body
- *
- * We store the body's *offset* into recv_buffer rather than a raw pointer,
- * because libuv_alloc_cb() may safe_realloc() the receive buffer between
- * successive TCP chunks (see #390). A raw pointer captured during the first
- * on_body() call would dangle as soon as realloc moved the buffer; the
- * offset stays correct because realloc preserves content. The pointer form
- * `request.body` is materialized from (recv_buffer + body_offset) later in
- * on_message_complete(), once the full message has arrived and the buffer
- * has settled at its final address.
- */
+/** Assemble decoded body chunks, excluding chunked-transfer framing. */
 static int on_body(llhttp_t *parser, const char *at, size_t length) {
     libuv_connection_t *conn = (libuv_connection_t *)parser->data;
 
-    if (!conn->body_present) {
-        // First chunk of this request's body — record where it lands.
-        // Guard against `at` somehow pointing outside recv_buffer (parser
-        // misuse or defensive programming): if so, skip tracking so the
-        // handler sees no body rather than a bogus offset.
-        if (at >= conn->recv_buffer &&
-            at <= conn->recv_buffer + conn->recv_buffer_size) {
-            conn->body_offset  = (size_t)(at - conn->recv_buffer);
-            conn->body_present = true;
-            conn->request.body_len = length;
-        }
-    } else {
-        // Continuation — only the length needs updating.
-        conn->request.body_len += length;
+    if (length == 0) {
+        return 0;
     }
+
+    size_t old_len = conn->request.body_len;
+    if (length > LIBUV_RECV_BUFFER_MAX - old_len) return HPE_USER;
+
+    size_t required = old_len + length + 1; /* +1 for NUL terminator */
+    if (required > conn->body_capacity) {
+        const size_t max_capacity = LIBUV_RECV_BUFFER_MAX + 1;
+        size_t new_capacity = conn->body_capacity ? conn->body_capacity : 1024;
+        while (new_capacity < required) {
+            if (new_capacity > max_capacity / 2) {
+                new_capacity = max_capacity;
+                break;
+            }
+            new_capacity *= 2;
+        }
+        if (new_capacity < required) return HPE_USER;
+
+        char *new_body = safe_realloc(conn->request.body, new_capacity);
+        if (!new_body) return HPE_USER;
+        conn->request.body = new_body;
+        conn->body_capacity = new_capacity;
+    }
+
+    char *body = conn->request.body;
+    memcpy(body + old_len, at, length);
+    body[old_len + length] = '\0';
+    conn->request.body_len = old_len + length;
 
     return 0;
 }
@@ -722,7 +824,8 @@ static void handler_after_work_cb(uv_work_t *req, int status) {
     conn->handler_on_worker = false;
 
     if (conn->close_completed) {
-        libuv_connection_destroy(conn);
+        if (conn->file_serve_refs == 0 && !conn->async_response_pending)
+            libuv_connection_destroy(conn);
         return;
     }
     if (conn->server->shutting_down || uv_is_closing((uv_handle_t *)&conn->handle)) {
@@ -790,14 +893,36 @@ static void static_file_resolve_handler(const http_request_t *req, http_response
     libuv_connection_t *conn = (libuv_connection_t *)req->user_data;
     const libuv_server_t *server = conn->server;
 
+    /* Reject ambiguous path spellings that can bypass path-based checks. */
+    if (strstr(req->path, "//") != NULL) {
+        http_response_set_json_error(res, 400, "Bad Request");
+        return;
+    }
+
+    /* Backups contain system configuration and must not inherit the public
+     * static asset policy merely because they live below web_root. */
+    if (strcmp(req->path, "/backups") == 0 ||
+        strncmp(req->path, "/backups/", 9) == 0) {
+        if (!httpd_authorize_global_action(req, res, AUTHZ_SYSTEM_ADMIN)) return;
+    }
+
     char file_path[MAX_PATH_LENGTH];
-    snprintf(file_path, sizeof(file_path), "%s%s", server->config.web_root, req->path);
+    int file_path_written = snprintf(file_path, sizeof(file_path), "%s%s",
+                                     server->config.web_root, req->path);
+    if (file_path_written < 0 || (size_t)file_path_written >= sizeof(file_path)) {
+        http_response_set_json_error(res, 400, "Bad Request");
+        return;
+    }
 
     struct stat st;
     bool original_exists = stat(file_path, &st) == 0;
     if (original_exists && S_ISDIR(st.st_mode)) {
-        snprintf(file_path, sizeof(file_path), "%s%s/index.html",
-                 server->config.web_root, req->path);
+        file_path_written = snprintf(file_path, sizeof(file_path), "%s%s/index.html",
+                                     server->config.web_root, req->path);
+        if (file_path_written < 0 || (size_t)file_path_written >= sizeof(file_path)) {
+            http_response_set_json_error(res, 400, "Bad Request");
+            return;
+        }
         original_exists = stat(file_path, &st) == 0 && S_ISREG(st.st_mode);
     }
 
@@ -840,16 +965,6 @@ static int on_message_complete(llhttp_t *parser) {
     libuv_connection_t *conn = (libuv_connection_t *)parser->data;
     conn->message_complete = true;
 
-    // Resolve the body pointer from the offset we accumulated during on_body
-    // callbacks. recv_buffer is stable from this point until the handler
-    // returns and libuv_connection_reset clears it (#390).
-    if (conn->body_present) {
-        conn->request.body = conn->recv_buffer + conn->body_offset;
-    } else {
-        conn->request.body = NULL;
-        conn->request.body_len = 0;
-    }
-
     // Find matching handler
     libuv_server_t *server = conn->server;
     request_handler_t handler = NULL;
@@ -857,7 +972,9 @@ static int on_message_complete(llhttp_t *parser) {
     for (int i = 0; i < server->handler_count; i++) {
         // Check method match (empty = any)
         if (server->handlers[i].method[0] != '\0') {
-            if (strcmp(server->handlers[i].method, conn->request.method_str) != 0) {
+            if (strcmp(server->handlers[i].method, conn->request.method_str) != 0 &&
+                !(conn->request.method == HTTP_METHOD_HEAD &&
+                  strcmp(server->handlers[i].method, "GET") == 0)) {
                 continue;
             }
         }
@@ -898,7 +1015,7 @@ static int on_message_complete(llhttp_t *parser) {
                   conn->request.path);
         http_response_set_json_error(&conn->response, 503, "Service temporarily unavailable");
         libuv_send_response_ex(conn, &conn->response, action);
-        return HPE_OK;
+        return HPE_PAUSED;
     }
 
     if (handler) {
@@ -912,7 +1029,7 @@ static int on_message_complete(llhttp_t *parser) {
             log_error("on_message_complete: Failed to allocate handler work context");
             http_response_set_json_error(&conn->response, 500, "Internal Server Error");
             libuv_send_response_ex(conn, &conn->response, action);
-            return HPE_OK;
+            return HPE_PAUSED;
         }
 
         hw->work.data = hw;
@@ -931,7 +1048,7 @@ static int on_message_complete(llhttp_t *parser) {
             safe_free(hw);
             http_response_set_json_error(&conn->response, 500, "Internal Server Error");
             libuv_send_response_ex(conn, &conn->response, action);
-            return HPE_OK;
+            return HPE_PAUSED;
         }
 
         // Pause the parser to prevent llhttp from continuing to parse
@@ -952,7 +1069,7 @@ static int on_message_complete(llhttp_t *parser) {
             log_error("on_message_complete: Failed to allocate static file work context");
             http_response_set_json_error(&conn->response, 500, "Internal Server Error");
             libuv_send_response_ex(conn, &conn->response, action);
-            return HPE_OK;
+            return HPE_PAUSED;
         }
 
         hw->work.data = hw;
@@ -972,7 +1089,7 @@ static int on_message_complete(llhttp_t *parser) {
             safe_free(hw);
             http_response_set_json_error(&conn->response, 500, "Internal Server Error");
             libuv_send_response_ex(conn, &conn->response, action);
-            return HPE_OK;
+            return HPE_PAUSED;
         }
 
         return HPE_PAUSED;

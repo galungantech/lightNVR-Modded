@@ -165,6 +165,7 @@ pub type uint16_t = u16;
 pub type uint64_t = u64;
 pub type uint_fast64_t = ::core::ffi::c_ulong;
 pub type uintptr_t = usize;
+pub type atomic_bool = bool;
 pub type atomic_uint_fast64_t = uint_fast64_t;
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(transparent)]
@@ -577,6 +578,7 @@ pub struct http_request_t {
     pub headers: [http_header_t; 50],
     pub num_headers: ::core::ffi::c_int,
     pub client_ip: [::core::ffi::c_char; 64],
+    pub is_tls: bool,
     pub request_id: [::core::ffi::c_char; 65],
     pub user_data: *mut ::core::ffi::c_void,
 }
@@ -607,9 +609,11 @@ pub struct libuv_connection {
     pub settings: llhttp_settings_t,
     pub request: http_request_t,
     pub response: http_response_t,
-    pub body_offset: size_t,
-    pub body_present: bool,
+    pub body_capacity: size_t,
+    pub unread_bytes: size_t,
     pub server: *mut libuv_server_t,
+    pub server_next: *mut libuv_connection,
+    pub server_prev: *mut libuv_connection,
     pub tls_session: *mut ::core::ffi::c_void,
     pub headers_complete: bool,
     pub message_complete: bool,
@@ -618,6 +622,7 @@ pub struct libuv_connection {
     pub keep_alive: bool,
     pub requests_handled: ::core::ffi::c_int,
     pub async_response_pending: bool,
+    pub file_serve_refs: ::core::ffi::c_uint,
     pub handler_on_worker: bool,
     pub close_completed: bool,
     pub go2rtc_websocket: *mut ::core::ffi::c_void,
@@ -644,15 +649,19 @@ pub struct libuv_server {
     pub listener: uv_tcp_t,
     pub stop_async: uv_async_t,
     pub config: http_server_config_t,
-    pub running: bool,
+    pub running: atomic_bool,
     pub owns_loop: bool,
-    pub shutting_down: bool,
+    pub shutting_down: atomic_bool,
     pub handlers: *mut C2Rust_Unnamed_10,
     pub handler_count: ::core::ffi::c_int,
     pub handler_capacity: ::core::ffi::c_int,
     pub tls_ctx: *mut ::core::ffi::c_void,
     pub thread: uv_thread_t,
-    pub thread_running: bool,
+    pub thread_running: atomic_bool,
+    pub thread_joinable: atomic_bool,
+    pub init_close_pending: ::core::ffi::c_uint,
+    pub connections: *mut libuv_connection,
+    pub destroy_pending: bool,
 }
 #[derive(Copy, Clone)]
 #[repr(C)]

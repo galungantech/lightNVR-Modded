@@ -86,10 +86,17 @@ test('timelines filter requested IDs, counts and ranges without revealing hidden
 test('large timeline IDs remain exact through JSON, playback and ZIP export',async({server},info)=>{
   const fixture=seedRecordings(server);
   const exact=['9007199254740991','9007199254740992','9007199254740993','9223372036854775807'];
+  const expectedBytesById=new Map<string,Buffer>();
+  const expectedDigestById=new Map<string,string>();
+  const sourceBytes=readFileSync(fixture.source);
   for(const id of exact) {
-    const file=path.join(fixture.directory,`${id}.mp4`);copyFileSync(fixture.source,file);
+    const file=path.join(fixture.directory,`${id}.mp4`);
+    const bytes=Buffer.concat([sourceBytes,Buffer.from(`\nlarge-id:${id}\n`,'utf8')]);
+    writeFileSync(file,bytes);
+    expectedBytesById.set(id,bytes);
+    expectedDigestById.set(id,createHash('sha256').update(bytes).digest('hex'));
     database(server,`INSERT INTO recordings(id,stream_name,camera_uuid,file_path,start_time,end_time,size_bytes,width,height,fps,codec,is_complete,trigger_type,playback_issue)
-      SELECT ?,stream_name,camera_uuid,?,start_time,end_time,size_bytes,width,height,fps,codec,is_complete,trigger_type,playback_issue FROM recordings WHERE id=?`,[BigInt(id),file,ids.playable]);
+      SELECT ?,stream_name,camera_uuid,?,start_time,end_time,?,width,height,fps,codec,is_complete,trigger_type,playback_issue FROM recordings WHERE id=?`,[BigInt(id),file,bytes.length,ids.playable]);
   }
   const expected=[Number.MAX_SAFE_INTEGER,...exact.slice(1)];
   const contract=await ok(server,'/api/openapi.json',admin);
@@ -101,17 +108,27 @@ test('large timeline IDs remain exact through JSON, playback and ZIP export',asy
   expect(validateRecordingTimeline(timeline)).toBe(true);
   for(const id of expected) expect(timeline.segments.some((row:{id:number|string})=>row.id===id)).toBe(true);
   const playback=await server.request(`/api/recordings/play/${exact[2]}`,{principal:'viewer'});
-  expect(playback.status).toBe(200);expect(Buffer.from(await playback.arrayBuffer())).toEqual(fixture.bytes);
+  expect(playback.status).toBe(200);expect(Buffer.from(await playback.arrayBuffer())).toEqual(expectedBytesById.get(exact[2]));
+  const exporter=await createUser(server,'large_id_exporter');
+  const exportRole=await role(server,'Large ID camera A exporter',['recordings.export']);
+  await policy(server,exporter,[{role_uuid:exportRole,scope:cameraScope(server.cameras.A.camera_uuid)}]);
+  const forbiddenExport=await wire(server,'/api/recordings/batch-download',exporter,'POST',{ids:[exact[2],ids.hidden],filename:'forbidden.zip'});
+  expect(forbiddenExport.response.status).toBe(403);
+  expect(forbiddenExport.body).not.toHaveProperty('token');
+  safeDenied(forbiddenExport.body,server,fixture);
   const accepted=await ok(server,'/api/recordings/batch-download',admin,'POST',{ids:exact.slice(1,3),filename:'exact.zip'});
   await expect.poll(async()=> (await ok(server,`/api/recordings/batch-download/status/${accepted.token}`,admin)).status,
     {timeout:15000,intervals:[50,100,200]}).toBe('complete');
   const zip=await server.request(`/api/recordings/batch-download/result/${accepted.token}`,{principal:'admin'});
   expect(zip.status).toBe(200);
   const archive=info.outputPath('exact.zip');writeFileSync(archive,Buffer.from(await zip.arrayBuffer()));
-  const members=JSON.parse(execFileSync('python3',['-c',
-    'import hashlib,json,sys,zipfile; z=zipfile.ZipFile(sys.argv[1]); assert z.testzip() is None; print(json.dumps({n:hashlib.sha256(z.read(n)).hexdigest() for n in z.namelist()}))',archive],{encoding:'utf8'}));
-  expect(Object.keys(members).sort()).toEqual(exact.slice(1,3).map(id=>`${id}.mp4`));
-  for(const digest of Object.values(members)) expect(digest).toBe(createHash('sha256').update(fixture.bytes).digest('hex'));
+  const zipInspect=JSON.parse(execFileSync('python3',['-c',
+    'import hashlib,json,sys,zipfile; z=zipfile.ZipFile(sys.argv[1]); assert z.testzip() is None; names=z.namelist(); print(json.dumps({"names":names,"digests":{n:hashlib.sha256(z.read(n)).hexdigest() for n in names}}))',archive],{encoding:'utf8'})) as {names:string[];digests:Record<string,string>};
+  const expectedNames=exact.slice(1,3).map(id=>`${id}.mp4`).sort();
+  expect([...zipInspect.names].sort()).toEqual(expectedNames);
+  expect(new Set(zipInspect.names).size).toBe(zipInspect.names.length);
+  const expectedMembers=Object.fromEntries(exact.slice(1,3).map(id=>[`${id}.mp4`,expectedDigestById.get(id)!]));
+  expect(zipInspect.digests).toEqual(expectedMembers);
 });
 
 test('recording reads fail closed on policy lookup failure and recover without empty or partial success',async({server})=>{
@@ -128,6 +145,8 @@ test('recording reads fail closed on policy lookup failure and recover without e
     for(const route of ['/api/recordings?limit=all','/api/recordings/tags','/api/recordings/detection-labels',
       '/api/recordings/protected','/api/recordings/protected?stream=A',
       `/api/recordings/${ids.playable}`,`/api/recordings/${ids.playable}/tags`,
+      `/api/recordings/play/${ids.playable}`,
+      `/api/recordings/play/${ids.playable}?prepare=1`,
       `/api/timeline/segments?stream=A&${timelineQuery(fixture)}`,
       `/api/timeline/manifest?stream=A&${timelineQuery(fixture)}`,
       `/api/timeline/play?stream=A&start=${fixture.start}`,
@@ -208,7 +227,7 @@ test('timeline manifests and playback keep captured ownership across reused and 
 test('real playable bytes support prefix, suffix, open and clamped ranges; invalid ranges match current protocol',async({server})=>{
   const fixture=seedRecordings(server);expect(fixture.probe).toMatchObject({streams:[{codec_name:'h264',codec_type:'video',width:96,height:64}]});
   const full=await media(server,ids.playable);expect(full.status).toBe(200);expect(full.headers.get('content-type')).toBe('video/mp4');expect(full.headers.get('accept-ranges')).toBe('bytes, bytes');expect(Number(full.headers.get('content-length'))).toBe(fixture.bytes.length);expect(Buffer.from(await full.arrayBuffer())).toEqual(fixture.bytes);
-  const size=fixture.bytes.length;const cases:[string,number,number][]=[['bytes=0-127',0,127],['bytes=128-',128,size-1],['bytes=-64',size-64,size-1],[`bytes=${size-4}-${size+100}`,size-4,size-1],[`bytes=-${size+100}`,0,size-1],['bytes=0',0,size-1],['bytes=0-3,8-9',0,3]];
+  const size=fixture.bytes.length;const cases:[string,number,number][]=[['bytes=0-127',0,127],['bytes=128-',128,size-1],['bytes=-64',size-64,size-1],[`bytes=${size-4}-${size+100}`,size-4,size-1],[`bytes=-${size+100}`,0,size-1]];
   const fragments:Buffer[]=[];
   for(const [range,start,end] of cases) {
     const response=await media(server,ids.playable,viewer,{Range:range});expect(response.status).toBe(206);expect(response.headers.get('content-range')).toBe(`bytes ${start}-${end}/${size}`);expect(Number(response.headers.get('content-length'))).toBe(end-start+1);
@@ -217,30 +236,59 @@ test('real playable bytes support prefix, suffix, open and clamped ranges; inval
   const reconstructed=path.join(fixture.directory,'reconstructed.mp4');writeFileSync(reconstructed,Buffer.concat(fragments));expect(readFileSync(reconstructed)).toEqual(fixture.bytes);
   const probe=JSON.parse(execFileSync('ffprobe',['-v','error','-show_entries','format=duration','-of','json',reconstructed],{encoding:'utf8'}));expect(Number(probe.format.duration)).toBeGreaterThan(1);
   execFileSync('ffmpeg',['-nostdin','-hide_banner','-loglevel','error','-i',reconstructed,'-f','null','-'],{timeout:10000});
-  for(const range of [`bytes=${size}-`,'bytes=5-1','items=0-1','bytes=-0']) {
+  for(const range of [`bytes=${size}-`,'bytes=5-1','items=0-1','bytes=-0','bytes=0','bytes=0-3,8-9']) {
     const response=await media(server,ids.playable,viewer,{Range:range});expect(response.status).toBe(416);expect(response.headers.get('content-range')).toBeNull();expect(validateApiError(await response.json())).toBe(true);
   }
 });
 
 test('playback preparation and thumbnails retain their own JSON/media and permission boundaries',async({server})=>{
   const fixture=seedRecordings(server);
+  const historical=seedHistoricalNameReuse(server,fixture);
   for(const suffix of ['?prepare=1&transcode=0','?prepare=1&transcode=1','?prepare=1','?prepare=1&archive=1&transcode=0']) {
     const ready=await media(server,ids.playable,viewer,{},suffix);expect(ready.status).toBe(200);expect(ready.headers.get('content-type')).toMatch(/^application\/json/);expect(validateRecordingPlaybackReady(await ready.json())).toBe(true);
   }
   for(const [id,status] of [[ids.progress,409],[ids.interrupted,422],[ids.hidden,403]] as const) {const response=await media(server,id,viewer,{},'?prepare=1');expect(response.status).toBe(status);safeDenied(await response.json(),server,fixture);}
   await ok(server,'/api/settings',admin,'POST',{generate_thumbnails:true,thumbnails_per_recording:3});
   const thumbnail=await server.request(`/api/recordings/thumbnail/${ids.playable}/0`,{principal:'viewer'});expect(thumbnail.status).toBe(200);expect(thumbnail.headers.get('content-type')).toBe('image/jpeg');expect(Buffer.from(await thumbnail.arrayBuffer())).toEqual(readFileSync(fixture.thumbnail));
-  for(const [route,identity,status] of [[`/api/recordings/thumbnail/${ids.hidden}/0`,viewer,403],[`/api/recordings/thumbnail/${ids.playable}/3`,viewer,400],[`/api/recordings/thumbnail/${ids.playable}/0`,anonymous,401]] as const) {const result=await wire(server,route,identity);expect(result.response.status).toBe(status);safeDenied(result.body,server,fixture);}
+  const historicalThumbnail=path.join(fixture.directory,'thumbnails',`${historical.hidden}_0.jpg`);
+  copyFileSync(fixture.thumbnail,historicalThumbnail);
+  for(const [route,identity,status] of [[`/api/recordings/thumbnail/${ids.hidden}/0`,viewer,403],[`/api/recordings/thumbnail/${historical.hidden}/0`,viewer,403],[`/api/recordings/thumbnail/${ids.playable}/3`,viewer,400],[`/api/recordings/thumbnail/${ids.playable}/0`,anonymous,401]] as const) {const result=await wire(server,route,identity);expect(result.response.status).toBe(status);safeDenied(result.body,server,fixture);}
   await ok(server,'/api/settings',admin,'POST',{thumbnails_per_recording:1});expect((await wire(server,`/api/recordings/thumbnail/${ids.playable}/1`,viewer)).response.status).toBe(403);
-  expect(validateRecordingPlaybackPreparing({status:'preparing',source:'archive',error:'Preparing archived recording'})).toBe(true);
+  const hevc=path.join(fixture.directory,`${ids.sibling}.mp4`);
+  execFileSync('ffmpeg',['-nostdin','-hide_banner','-loglevel','error','-i',fixture.source,'-an','-c:v','libx265','-threads','1','-x265-params','log-level=error:pools=1:frame-threads=1','-tag:v','hvc1','-y',hevc],{timeout:20000});
+  database(server,'UPDATE recordings SET codec=?,size_bytes=? WHERE id=?',['hevc',readFileSync(hevc).length,ids.sibling]);
+  const prepareRoute='?prepare=1&transcode=1';
+  const preparing=await media(server,ids.sibling,viewer,{},prepareRoute);
+  expect(preparing.status).toBe(202);
+  expect(preparing.headers.get('retry-after')).toBe('2');
+  expect(validateRecordingPlaybackPreparing(await preparing.json())).toBe(true);
+  await expect.poll(async()=>{
+    const response=await media(server,ids.sibling,viewer,{},prepareRoute);
+    const body=await response.json();
+    return response.status===200 && validateRecordingPlaybackReady(body);
+  },{timeout:15000}).toBe(true);
+  const preparedMedia=await media(server,ids.sibling,viewer,{},'?transcode=1');
+  expect(preparedMedia.status).toBe(200);
+  expect(preparedMedia.headers.get('content-type')).toBe('video/mp4');
+  const preparedBytes=Buffer.from(await preparedMedia.arrayBuffer());
+  expect(preparedBytes.length).toBeGreaterThan(0);
+  const preparedFile=path.join(fixture.directory,`${ids.sibling}.prepared.mp4`);
+  writeFileSync(preparedFile,preparedBytes);
+  const codec=execFileSync('ffprobe',['-v','error','-select_streams','v:0','-show_entries','stream=codec_name','-of','default=noprint_wrappers=1:nokey=1',preparedFile],{timeout:20000}).toString().trim();
+  expect(codec).toBe('h264');
+  execFileSync('ffmpeg',['-nostdin','-hide_banner','-loglevel','error','-i',preparedFile,'-f','null','-'],{timeout:20000});
+  unlinkSync(preparedFile);
   expect(validateRecordingPlaybackReady({status:'preparing'})).toBe(false);expect(validateRecordingPlaybackPreparing({status:'ready'})).toBe(false);
 });
 
 test('durable recording IDs survive sorting, repeated polling and supported sibling deletion',async({server})=>{
+  // This populates the recording rows exercised by the ordering and deletion requests.
   seedRecordings(server);
-  const original=await page(server,viewer,'limit=all&sort=id&order=asc');
-  for(const order of ['desc','asc']) {
-    const next=await page(server,viewer,`limit=all&sort=id&order=${order}`);expect(sortedIds(next.recordings)).toEqual(sortedIds(original.recordings));
+  const ascIds:number[]=[ids.playable,ids.sibling,ids.interrupted,ids.progress].sort((a,b)=>a-b);
+  const descIds=[...ascIds].reverse();
+  for(const order of ['desc','asc'] as const) {
+    const next=await page(server,viewer,`limit=all&sort=id&order=${order}`);
+    expect(next.recordings.map((row:{id:number})=>row.id)).toEqual(order==='asc'?ascIds:descIds);
     const detail=await ok(server,`/api/recordings/${ids.playable}`,viewer);expect(detail.id).toBe(ids.playable);
   }
   const deletion=await wire(server,`/api/recordings/${ids.sibling}`,admin,'DELETE');expect(deletion.response.ok).toBe(true);
@@ -249,14 +297,14 @@ test('durable recording IDs survive sorting, repeated polling and supported sibl
   expect((await wire(server,`/api/recordings/${ids.sibling}`,viewer)).response.status).toBe(404);
 });
 
-test('historical capture UUID wins over reused names in rows, counts, facets, detail labels and timelines',async({server})=>{
+test('historical capture UUID wins over reused names in rows, counts, facets, detection status and timelines',async({server})=>{
   const fixture=seedRecordings(server);const historical=seedHistoricalNameReuse(server,fixture);
   const result=await page(server);expect(sortedIds(result.recordings)).toEqual([...replayIds,historical.visible]);expect(result.pagination.total).toBe(5);
   const serialized=JSON.stringify(result);for(const forbidden of [server.cameras.B.camera_uuid,'historical-hidden-label','hidden-vehicle'])expect(serialized).not.toContain(forbidden);
   expect(sortedIds((await page(server,viewer,'limit=all&stream=A')).recordings)).toEqual([...replayIds,historical.visible]);
   const tags=await ok(server,'/api/recordings/tags',viewer);expect(tags.tags).toContain('historical-visible-tag');expect(tags.tags).not.toContain('historical-hidden-tag');
   const labels=await ok(server,'/api/recordings/detection-labels',viewer);expect(labels.labels).toContain('historical-visible-label');expect(labels.labels).not.toContain('historical-hidden-label');
-  for(const id of [ids.playable,historical.visible]) {const detail=await ok(server,`/api/recordings/${id}`,viewer);expect(validateRecordingDetail(detail)).toBe(true);expect(JSON.stringify(detail)).not.toContain('historical-hidden-label');}
+  for(const id of [ids.playable,historical.visible]) {const detail=await ok(server,`/api/recordings/${id}`,viewer);expect(validateRecordingDetail(detail)).toBe(true);expect(detail.id).toBe(id);expect(detail.camera_uuid).toBe(server.cameras.A.camera_uuid);expect(detail.has_detection).toBe(true);expect(JSON.stringify(detail)).not.toContain('historical-hidden-label');}
   for(const selector of ['stream=A',`camera_uuid=${server.cameras.A.camera_uuid}`]) {
     const timeline=await ok(server,`/api/timeline/segments?${selector}&${timelineQuery(fixture)}`,viewer);expect(sortedIds(timeline.segments)).toEqual([...replayIds,historical.visible]);expect(timeline.segment_count).toBe(5);
   }
@@ -271,23 +319,57 @@ test('historical capture UUID wins over reused names in rows, counts, facets, de
 
 });
 
-test('related mutation boundaries reject historical and mixed unauthorized recording sets without claiming action coverage',async({server})=>{
+test('related mutation boundaries reject historical and mixed unauthorized sets with authorized controls',async({server})=>{
   const fixture=seedRecordings(server);const historical=seedHistoricalNameReuse(server,fixture);
   const actor=await createUser(server,'historical_writer');const actions=await role(server,'Capture-bound fixture writes',['evidence.protect','recording.delete','recordings.export']);await policy(server,actor,[{role_uuid:actions,scope:cameraScope(server.cameras.A.camera_uuid)}]);
   const db=new DatabaseSync(path.join(server.directory,'lightnvr.db'));
-  const state=()=>db.prepare('SELECT id,camera_uuid,protected,file_path FROM recordings WHERE id=?').get(historical.hidden);
+  const state=()=>db.prepare('SELECT id,camera_uuid,protected,file_path,deletion_pending FROM recordings WHERE id=?').get(historical.hidden) as {id:number;camera_uuid:string;protected:number;file_path:string;deletion_pending:number}|undefined;
+  const rowById=(id:number)=>db.prepare('SELECT id,camera_uuid,protected,file_path,deletion_pending FROM recordings WHERE id=?').get(id) as {id:number;camera_uuid:string;protected:number;file_path:string;deletion_pending:number}|undefined;
   try {
-    const before=state();const hash=createHash('sha256').update(readFileSync(fixture.source)).digest('hex');
+    const before=state();
+    if(!before || typeof before.file_path!=='string')throw new Error('Historical recording has no file path');
+    const targetPath=path.isAbsolute(before.file_path)?before.file_path:path.join(fixture.directory,before.file_path);
+    const hash=createHash('sha256').update(readFileSync(targetPath)).digest('hex');
+
+    const authorizedId=ids.playable;
+    const authorizedBefore=rowById(authorizedId);
+    if(!authorizedBefore || typeof authorizedBefore.file_path!=='string')throw new Error('Authorized recording has no file path');
+    const toggledProtected=authorizedBefore.protected?0:1;
+    const protectOk=await wire(server,`/api/recordings/${authorizedId}/protect`,actor,'PUT',{protected:!!toggledProtected});
+    expect(protectOk.response.status).toBe(200);
+    expect(rowById(authorizedId)?.protected).toBe(toggledProtected);
+    const protectRestore=await wire(server,`/api/recordings/${authorizedId}/protect`,actor,'PUT',{protected:!!authorizedBefore.protected});
+    expect(protectRestore.response.status).toBe(200);
+    expect(rowById(authorizedId)?.protected).toBe(authorizedBefore.protected);
+    const downloadOk=await server.request(`/api/recordings/download/${authorizedId}`,{principal:'anonymous',headers:actor.headers});
+    expect(downloadOk.status).toBe(200);
+    expect(Buffer.from(await downloadOk.arrayBuffer())).toEqual(fixture.bytes);
+
     for(const [route,method,body] of [[`/api/recordings/${historical.hidden}/protect`,'PUT',{protected:true}],[`/api/recordings/${historical.hidden}`,'DELETE',undefined],[`/api/recordings/download/${historical.hidden}`,'GET',undefined]] as const) {
-      const denied=await wire(server,route,actor,method,body);expect(denied.response.status).toBe(403);safeDenied(denied.body,server,fixture);expect(state()).toEqual(before);expect(existsSync(fixture.source)).toBe(true);expect(createHash('sha256').update(readFileSync(fixture.source)).digest('hex')).toBe(hash);
+      const denied=await wire(server,route,actor,method,body);expect(denied.response.status).toBe(403);safeDenied(denied.body,server,fixture);expect(state()).toEqual(before);expect(existsSync(targetPath)).toBe(true);expect(createHash('sha256').update(readFileSync(targetPath)).digest('hex')).toBe(hash);
     }
     const batchIds=[ids.playable,ids.hidden];
-    const batchRows=batchIds.map(id=>db.prepare('SELECT id,camera_uuid,protected,file_path FROM recordings WHERE id=?').get(id));
+    const batchRows=batchIds.map(id=>db.prepare('SELECT id,camera_uuid,protected,file_path,deletion_pending FROM recordings WHERE id=?').get(id));
     const batchHashes=batchIds.map(id=>createHash('sha256').update(readFileSync(path.join(fixture.directory,`${id}.mp4`))).digest('hex'));
     const denied=await wire(server,'/api/recordings/batch-delete',actor,'POST',{ids:batchIds});
     expect(denied.response.status).toBe(403);safeDenied(denied.body,server,fixture);expect(denied.body).not.toHaveProperty('job_id');
-    expect(batchIds.map(id=>db.prepare('SELECT id,camera_uuid,protected,file_path FROM recordings WHERE id=?').get(id))).toEqual(batchRows);
+    expect(batchIds.map(id=>db.prepare('SELECT id,camera_uuid,protected,file_path,deletion_pending FROM recordings WHERE id=?').get(id))).toEqual(batchRows);
     expect(batchIds.map(id=>createHash('sha256').update(readFileSync(path.join(fixture.directory,`${id}.mp4`))).digest('hex'))).toEqual(batchHashes);
+    const deleteOk=await wire(server,`/api/recordings/${ids.sibling}`,actor,'DELETE');
+    expect(deleteOk.response.status).toBe(200);
+    expect(rowById(ids.sibling)).toBeUndefined();
+    expect(existsSync(path.join(fixture.directory,`${ids.sibling}.mp4`))).toBe(false);
+    const batchOk=await wire(server,'/api/recordings/batch-delete',actor,'POST',{ids:[ids.playable]});
+    expect(batchOk.response.status).toBe(202);
+    expect(typeof batchOk.body.job_id).toBe('string');
+    let completed:{complete?:boolean;succeeded?:number;pending_deletions?:number}={};
+    await expect.poll(async()=>{completed=await ok(server,`/api/recordings/batch-delete/progress/${batchOk.body.job_id}`,actor);return completed.complete===true&&completed.succeeded===1;},{timeout:15000}).toBe(true);
+    expect(completed.pending_deletions).toBe(1);
+    const ledger=db.prepare('SELECT COUNT(*) AS count FROM storage_deletions WHERE recording_id=?').get(ids.playable) as {count:number};
+    expect(ledger.count).toBe(1);
+    const pendingRow=rowById(ids.playable);
+    if(pendingRow)expect(pendingRow.deletion_pending).toBe(1);
+    else expect(existsSync(path.join(fixture.directory,`${ids.playable}.mp4`))).toBe(false);
   } finally {db.close();}
 });
 

@@ -62,6 +62,7 @@ unsafe extern "C" {
         cb: uv_write_cb,
     ) -> ::core::ffi::c_int;
     unsafe fn libuv_connection_reset(conn: *mut libuv_connection_t);
+    unsafe fn libuv_connection_destroy(conn: *mut libuv_connection_t);
     unsafe fn libuv_parse_range_header(
         range_header: *const ::core::ffi::c_char,
         file_size: size_t,
@@ -101,6 +102,7 @@ unsafe extern "C" {
         __accept: *const ::core::ffi::c_char,
     ) -> ::core::ffi::c_ulong;
     unsafe fn strlen(__s: *const ::core::ffi::c_char) -> size_t;
+    unsafe fn malloc(__size: size_t) -> *mut ::core::ffi::c_void;
     unsafe fn calloc(__nmemb: size_t, __size: size_t) -> *mut ::core::ffi::c_void;
     unsafe fn free(__ptr: *mut ::core::ffi::c_void);
 }
@@ -196,6 +198,7 @@ pub struct http_request_t {
     pub headers: [http_header_t; 50],
     pub num_headers: ::core::ffi::c_int,
     pub client_ip: [::core::ffi::c_char; 64],
+    pub is_tls: bool,
     pub request_id: [::core::ffi::c_char; 65],
     pub user_data: *mut ::core::ffi::c_void,
 }
@@ -665,6 +668,7 @@ pub union C2Rust_Unnamed_12 {
     pub reserved2: [*mut ::core::ffi::c_void; 1],
     pub write_extra: uv__req_write_extra_s,
 }
+pub type atomic_bool = bool;
 #[derive(Copy, Clone)]
 #[repr(C)]
 pub struct http_server_config_t {
@@ -693,31 +697,19 @@ pub struct libuv_server {
     pub listener: uv_tcp_t,
     pub stop_async: uv_async_t,
     pub config: http_server_config_t,
-    pub running: bool,
+    pub running: atomic_bool,
     pub owns_loop: bool,
-    pub shutting_down: bool,
+    pub shutting_down: atomic_bool,
     pub handlers: *mut C2Rust_Unnamed_13,
     pub handler_count: ::core::ffi::c_int,
     pub handler_capacity: ::core::ffi::c_int,
     pub tls_ctx: *mut ::core::ffi::c_void,
     pub thread: uv_thread_t,
-    pub thread_running: bool,
-}
-#[derive(Copy, Clone)]
-#[repr(C)]
-pub struct C2Rust_Unnamed_13 {
-    pub path: [::core::ffi::c_char; 256],
-    pub method: [::core::ffi::c_char; 16],
-    pub handler: request_handler_t,
-}
-pub type libuv_server_t = libuv_server;
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[repr(transparent)]
-pub struct write_complete_action_t(pub ::core::ffi::c_uint);
-impl write_complete_action_t {
-    pub const WRITE_ACTION_NONE: Self = Self(0);
-    pub const WRITE_ACTION_KEEP_ALIVE: Self = Self(1);
-    pub const WRITE_ACTION_CLOSE: Self = Self(2);
+    pub thread_running: atomic_bool,
+    pub thread_joinable: atomic_bool,
+    pub init_close_pending: ::core::ffi::c_uint,
+    pub connections: *mut libuv_connection,
+    pub destroy_pending: bool,
 }
 #[derive(Copy, Clone)]
 #[repr(C)]
@@ -731,9 +723,11 @@ pub struct libuv_connection {
     pub settings: llhttp_settings_t,
     pub request: http_request_t,
     pub response: http_response_t,
-    pub body_offset: size_t,
-    pub body_present: bool,
+    pub body_capacity: size_t,
+    pub unread_bytes: size_t,
     pub server: *mut libuv_server_t,
+    pub server_next: *mut libuv_connection,
+    pub server_prev: *mut libuv_connection,
     pub tls_session: *mut ::core::ffi::c_void,
     pub headers_complete: bool,
     pub message_complete: bool,
@@ -742,6 +736,7 @@ pub struct libuv_connection {
     pub keep_alive: bool,
     pub requests_handled: ::core::ffi::c_int,
     pub async_response_pending: bool,
+    pub file_serve_refs: ::core::ffi::c_uint,
     pub handler_on_worker: bool,
     pub close_completed: bool,
     pub go2rtc_websocket: *mut ::core::ffi::c_void,
@@ -751,6 +746,22 @@ pub struct libuv_connection {
     pub deferred_content_type: [::core::ffi::c_char; 128],
     pub deferred_extra_headers: [::core::ffi::c_char; 512],
     pub deferred_action: write_complete_action_t,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct write_complete_action_t(pub ::core::ffi::c_uint);
+impl write_complete_action_t {
+    pub const WRITE_ACTION_NONE: Self = Self(0);
+    pub const WRITE_ACTION_KEEP_ALIVE: Self = Self(1);
+    pub const WRITE_ACTION_CLOSE: Self = Self(2);
+}
+pub type libuv_server_t = libuv_server;
+#[derive(Copy, Clone)]
+#[repr(C)]
+pub struct C2Rust_Unnamed_13 {
+    pub path: [::core::ffi::c_char; 256],
+    pub method: [::core::ffi::c_char; 16],
+    pub handler: request_handler_t,
 }
 pub type libuv_connection_t = libuv_connection;
 #[derive(Copy, Clone)]
@@ -774,9 +785,8 @@ pub struct archive_stream_t {
     pub error: [::core::ffi::c_char; 256],
     pub headers: [::core::ffi::c_char; 1024],
     pub header_length: size_t,
-    pub buffer: [::core::ffi::c_uchar; 1048576],
+    pub buffer: *mut ::core::ffi::c_uchar,
 }
-pub type atomic_bool = bool;
 #[derive(Copy, Clone)]
 #[repr(C)]
 pub struct storage_remote_source_t {
@@ -852,6 +862,7 @@ static mut active_streams: ::core::ffi::c_uint = 0;
 unsafe extern "C" fn archive_release(mut stream: *mut archive_stream_t) {
     (*stream).references = (*stream).references.wrapping_sub(1);
     if (*stream).references == 0 as ::core::ffi::c_uint {
+        free((*stream).buffer as *mut ::core::ffi::c_void);
         free(stream as *mut ::core::ffi::c_void);
     }
 }
@@ -909,6 +920,12 @@ unsafe extern "C" fn archive_finish(mut stream: *mut archive_stream_t, mut faile
     (*conn).async_response_pending = r#false != 0;
     let mut headers_sent: bool = (*stream).headers_sent;
     archive_free(stream);
+    if (*conn).close_completed {
+        if !(*conn).handler_on_worker && (*conn).file_serve_refs == 0 as ::core::ffi::c_uint {
+            libuv_connection_destroy(conn);
+        }
+        return;
+    }
     if failed as ::core::ffi::c_int != 0 && !headers_sent {
         http_response_set_json_error(
             &raw mut (*conn).response,
@@ -928,7 +945,7 @@ unsafe extern "C" fn archive_finish(mut stream: *mut archive_stream_t, mut faile
     } else if !failed
         && (*conn).keep_alive as ::core::ffi::c_int != 0
         && llhttp_should_keep_alive(&raw mut (*conn).parser) != 0
-        && !::core::ptr::read_volatile::<bool>(&raw const (*(*conn).server).shutting_down)
+        && !(*(*conn).server).shutting_down
     {
         libuv_connection_reset(conn);
     } else {
@@ -973,7 +990,7 @@ unsafe extern "C" fn archive_read(mut work: *mut uv_work_t) {
             (*stream).offset,
             (*stream).length,
             (*stream).source.size,
-            &raw mut (*stream).buffer as *mut ::core::ffi::c_uchar as *mut ::core::ffi::c_void,
+            (*stream).buffer as *mut ::core::ffi::c_void,
             &raw mut control,
             &raw mut (*stream).error as *mut ::core::ffi::c_char,
         );
@@ -1021,7 +1038,7 @@ unsafe extern "C" fn archive_read_done(mut work: *mut uv_work_t, mut status: ::c
     let c2rust_fresh1 = count;
     count = count.wrapping_add(1);
     buffers[c2rust_fresh1 as usize] = uv_buf_init(
-        &raw mut (*stream).buffer as *mut ::core::ffi::c_uchar as *mut ::core::ffi::c_char,
+        (*stream).buffer as *mut ::core::ffi::c_char,
         (*stream).length as ::core::ffi::c_uint,
     );
     (*stream).write.data = stream as *mut ::core::ffi::c_void;
@@ -1286,6 +1303,22 @@ pub unsafe extern "C" fn recording_archive_start(
         );
         (*conn).archive_stream = NULL;
         archive_free(stream);
+        return -1 as ::core::ffi::c_int;
+    }
+    (*stream).buffer = malloc(ARCHIVE_CHUNK as size_t) as *mut ::core::ffi::c_uchar;
+    if (*stream).buffer.is_null() {
+        (*conn).archive_stream = NULL;
+        archive_free(stream);
+        http_response_set_json_error(
+            &raw mut (*conn).response,
+            503 as ::core::ffi::c_int,
+            b"Archive streaming is busy; retry later\0".as_ptr() as *const ::core::ffi::c_char,
+        );
+        http_response_add_header(
+            &raw mut (*conn).response,
+            b"Retry-After\0".as_ptr() as *const ::core::ffi::c_char,
+            b"5\0".as_ptr() as *const ::core::ffi::c_char,
+        );
         return -1 as ::core::ffi::c_int;
     }
     (*stream).offset = start as uint64_t;
@@ -1629,6 +1662,8 @@ pub unsafe extern "C" fn recording_archive_disconnected(mut conn: *mut libuv_con
     }
     (*stream).conn = ::core::ptr::null_mut::<libuv_connection_t>();
     ::core::sync::atomic::AtomicBool::from_ptr(&raw mut (*stream).cancelled).store(true, ::core::sync::atomic::Ordering::SeqCst);
+    (*conn).async_response_pending = r#false != 0;
+    archive_stop_timer(stream);
 }
 pub const NULL: *mut ::core::ffi::c_void = ::core::ptr::null_mut::<::core::ffi::c_void>();
 pub const r#true: ::core::ffi::c_int = 1 as ::core::ffi::c_int;

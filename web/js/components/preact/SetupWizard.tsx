@@ -10,8 +10,9 @@ import {getSystemSettings,getSystemInformation,updateSystemSettings,updateSetupS
  *   3 – Complete / summary
  */
 
-import type { ComponentChildren } from 'preact';
-import { useState, useEffect, useCallback } from 'preact/hooks';
+import { cloneElement } from 'preact';
+import type { ComponentChildren, VNode } from 'preact';
+import { useState, useEffect, useCallback, useId, useRef } from 'preact/hooks';
 import { showStatusMessage } from './ToastContainer.tsx';
 import { useI18n } from '../../i18n.ts';
 
@@ -57,11 +58,23 @@ function StepDots({ current, total }: { current: number; total: number }) {
 }
 
 function Field({ label, hint, children }: { label: ComponentChildren; hint?: ComponentChildren; children?: ComponentChildren }) {
+  const inputId = useId();
+  const hintId = `${inputId}-hint`;
+
+  const childNode = children as VNode | undefined;
+  const enhancedChild =
+    childNode && typeof childNode === 'object' && 'type' in childNode
+      ? cloneElement(childNode, {
+          id: inputId,
+          'aria-describedby': hint ? hintId : undefined,
+        })
+      : children;
+
   return (
     <div class="mb-5">
-      <label class="block text-sm font-medium mb-1">{label}</label>
-      {children}
-      {hint && <p class="text-xs text-muted-foreground mt-1">{hint}</p>}
+      <label for={inputId} class="block text-sm font-medium mb-1">{label}</label>
+      {enhancedChild}
+      {hint && <p id={hintId} class="text-xs text-muted-foreground mt-1">{hint}</p>}
     </div>
   );
 }
@@ -106,13 +119,14 @@ function StorageStep({ form, onChange }: { form: WizardForm; onChange: WizardFor
           class="w-full p-2 border border-input rounded bg-background text-foreground"
           value={form.storagePath}
           onInput={e => onChange('storagePath', (e.target as HTMLInputElement).value)}
-          placeholder="/var/lib/lightnvr/recordings"
+          placeholder="/var/lib/lightnvr/data/recordings"
         />
       </Field>
       <Field label={t('setupWizard.maxStorage')} hint={t('setupWizard.maxStorageHint')}>
         <input
           type="number"
           min="0"
+          step="any"
           class="w-full p-2 border border-input rounded bg-background text-foreground"
           value={form.maxStorageSize}
           onInput={e => onChange('maxStorageSize', (e.target as HTMLInputElement).value)}
@@ -124,7 +138,7 @@ function StorageStep({ form, onChange }: { form: WizardForm; onChange: WizardFor
           class="w-full p-2 border border-input rounded bg-background text-foreground"
           value={form.dbPath}
           onInput={e => onChange('dbPath', (e.target as HTMLInputElement).value)}
-          placeholder="/var/lib/lightnvr/lightnvr.db"
+          placeholder="/var/lib/lightnvr/data/database/lightnvr.db"
         />
       </Field>
     </div>
@@ -140,7 +154,7 @@ function PerformanceStep({ form, onChange, cpuCores, maxStreamsCeiling }: {
   maxStreamsCeiling: number;
 }) {
   const { t } = useI18n();
-  const recommended = cpuCores > 0 ? cpuCores * 2 : '?';
+  const recommended = cpuCores > 0 ? Math.min(128, Math.max(2, cpuCores * 2)) : '?';
   return (
     <div>
       <h2 class="text-xl font-bold mb-1">{t('setupWizard.performanceTitle')}</h2>
@@ -224,10 +238,26 @@ export function SetupWizard({ onClose }: { onClose: () => void }) {
   const TOTAL_STEPS = 4;
   const [step, setStep] = useState(0);
   const [saving, setSaving] = useState(false);
+  const [settingsLoaded, setSettingsLoaded] = useState(false);
+  const [settingsLoadFailed, setSettingsLoadFailed] = useState(false);
   const [saved, setSaved] = useState(false);
   const [restartRequired, setRestartRequired] = useState(false);
   const [cpuCores, setCpuCores] = useState(0);
   const [maxStreamsCeiling, setMaxStreamsCeiling] = useState(1024);
+  const dirtyFieldsRef = useRef<Record<keyof WizardForm, boolean>>({
+    storagePath: false,
+    maxStorageSize: false,
+    dbPath: false,
+    threadPoolSize: false,
+    maxStreams: false,
+  });
+  const BYTES_PER_GB = 1024 ** 3;
+
+  const bytesToGbString = (bytes: number): string => {
+    if (!Number.isFinite(bytes) || bytes <= 0) return '0';
+    const gb = bytes / BYTES_PER_GB;
+    return String(gb);
+  };
 
   const [form, setForm] = useState<WizardForm>({
     storagePath: '',
@@ -236,24 +266,40 @@ export function SetupWizard({ onClose }: { onClose: () => void }) {
     threadPoolSize: '',
     maxStreams: '32',
   });
+  const formRef = useRef(form);
+  formRef.current = form;
 
   useEffect(() => {
     getSystemSettings()
       .then((data) => {
-        if (!data) return;
+        if (!data) {
+          setSettingsLoadFailed(true);
+          return;
+        }
         setForm(f => ({
           ...f,
-          storagePath:    data.storage_path   || f.storagePath,
-          maxStorageSize: data.max_storage_size != null ? String(data.max_storage_size) : f.maxStorageSize,
-          dbPath:         data.db_path         || f.dbPath,
-          threadPoolSize: data.web_thread_pool_size != null ? String(data.web_thread_pool_size) : f.threadPoolSize,
-          maxStreams:     data.max_streams     != null ? String(data.max_streams)      : f.maxStreams,
+          storagePath: dirtyFieldsRef.current.storagePath
+            ? f.storagePath
+            : (data.storage_path || f.storagePath),
+          maxStorageSize: dirtyFieldsRef.current.maxStorageSize
+            ? f.maxStorageSize
+            : (data.max_storage_size != null ? bytesToGbString(data.max_storage_size) : f.maxStorageSize),
+          dbPath: dirtyFieldsRef.current.dbPath
+            ? f.dbPath
+            : (data.db_path || f.dbPath),
+          threadPoolSize: dirtyFieldsRef.current.threadPoolSize
+            ? f.threadPoolSize
+            : (data.web_thread_pool_size != null ? String(data.web_thread_pool_size) : f.threadPoolSize),
+          maxStreams: dirtyFieldsRef.current.maxStreams
+            ? f.maxStreams
+            : (data.max_streams != null ? String(data.max_streams) : f.maxStreams),
         }));
         if (data.max_streams_ceiling != null) {
           setMaxStreamsCeiling(data.max_streams_ceiling);
         }
+        setSettingsLoaded(true);
       })
-      .catch(() => {});
+      .catch(() => setSettingsLoadFailed(true));
 
     getSystemInformation()
       .then((data) => {
@@ -264,22 +310,90 @@ export function SetupWizard({ onClose }: { onClose: () => void }) {
   }, []);
 
   const handleChange = useCallback((key: keyof WizardForm, value: string) => {
+    dirtyFieldsRef.current[key] = true;
+    formRef.current = { ...formRef.current, [key]: value };
     setForm(f => ({ ...f, [key]: value }));
   }, []);
 
   const saveSettings = async () => {
+    savingRef.current = true;
     setSaving(true);
     try {
+      if (!settingsLoaded || settingsLoadFailed) {
+        showStatusMessage(
+          t('setupWizard.saveFailed', { error: 'Settings are still loading or failed to load. Please wait and try again.' }),
+          'error'
+        );
+        return false;
+      }
+      const submittedFormSnapshot = {
+        storagePath: form.storagePath,
+        maxStorageSize: form.maxStorageSize,
+        dbPath: form.dbPath,
+        threadPoolSize: form.threadPoolSize,
+        maxStreams: form.maxStreams,
+      };
+      const submittedSnapshotKey = JSON.stringify(submittedFormSnapshot);
+
+      const trimmedMaxStorageSize = submittedFormSnapshot.maxStorageSize.trim();
+      if (trimmedMaxStorageSize === '') {
+        showStatusMessage(t('setupWizard.saveFailed', { error: 'Max storage size is required. Enter 0 explicitly to allow zero.' }), 'error');
+        return false;
+      }
+      const parsedMaxStorageGb = Number(trimmedMaxStorageSize);
+      if (!Number.isFinite(parsedMaxStorageGb) || parsedMaxStorageGb < 0) {
+        showStatusMessage(t('setupWizard.saveFailed', { error: 'Max storage size must be a finite number greater than or equal to 0.' }), 'error');
+        return false;
+      }
+      const validatedMaxStorageBytes = Math.round(parsedMaxStorageGb * BYTES_PER_GB);
+      if (!Number.isSafeInteger(validatedMaxStorageBytes)) {
+        showStatusMessage(t('setupWizard.saveFailed', { error: 'Max storage size is too large.' }), 'error');
+        return false;
+      }
+
+      let validatedThreadPoolSize: number | undefined = undefined;
+      if (submittedFormSnapshot.threadPoolSize.trim() !== '') {
+        const parsedThreadPoolSize = Number(submittedFormSnapshot.threadPoolSize);
+        if (!Number.isFinite(parsedThreadPoolSize) || !Number.isInteger(parsedThreadPoolSize)) {
+          showStatusMessage(t('setupWizard.saveFailed', { error: 'Thread pool size must be an integer.' }), 'error');
+          return false;
+        }
+        if (parsedThreadPoolSize < 2 || parsedThreadPoolSize > 128) {
+          showStatusMessage(t('setupWizard.saveFailed', { error: 'Thread pool size must be between 2 and 128.' }), 'error');
+          return false;
+        }
+        validatedThreadPoolSize = parsedThreadPoolSize;
+      }
+
+      const parsedMaxStreams = Number(submittedFormSnapshot.maxStreams);
+      if (!Number.isFinite(parsedMaxStreams) || !Number.isInteger(parsedMaxStreams)) {
+        showStatusMessage(t('setupWizard.saveFailed', { error: 'Max streams must be an integer.' }), 'error');
+        return false;
+      }
+      if (parsedMaxStreams < 1 || parsedMaxStreams > maxStreamsCeiling) {
+        showStatusMessage(t('setupWizard.saveFailed', { error: `Max streams must be between 1 and ${maxStreamsCeiling}.` }), 'error');
+        return false;
+      }
+
       const payload: SetupSettingsPayload = {
-        storage_path:         form.storagePath    || undefined,
-        max_storage_size:     parseInt(form.maxStorageSize, 10) || 0,
-        db_path:              form.dbPath         || undefined,
-        web_thread_pool_size: form.threadPoolSize ? parseInt(form.threadPoolSize, 10) : undefined,
-        max_streams:          parseInt(form.maxStreams, 10) || 32,
+        storage_path:         submittedFormSnapshot.storagePath || undefined,
+        max_storage_size:     validatedMaxStorageBytes,
+        db_path:              submittedFormSnapshot.dbPath || undefined,
+        web_thread_pool_size: validatedThreadPoolSize,
+        max_streams:          parsedMaxStreams,
       };
       (Object.keys(payload) as (keyof SetupSettingsPayload)[]).forEach(k => payload[k] === undefined && delete payload[k]);
 
       const result = await updateSystemSettings(payload);
+
+      const currentSnapshotKey = JSON.stringify(formRef.current);
+      if (currentSnapshotKey !== submittedSnapshotKey) {
+        showStatusMessage(
+          t('setupWizard.saveFailed', { error: 'Settings changed while saving. Please save again to apply the latest values.' }),
+          'error'
+        );
+        return false;
+      }
 
       setRestartRequired(result.restart_required);
       setSaved(true);
@@ -288,30 +402,108 @@ export function SetupWizard({ onClose }: { onClose: () => void }) {
       showStatusMessage(t('setupWizard.saveFailed', { error: (err as Error).message }), 'error');
       return false;
     } finally {
+      savingRef.current = false;
       setSaving(false);
     }
   };
 
   const handleNext = async () => {
+    if (savingRef.current || completingRef.current) return;
     if (step === TOTAL_STEPS - 2 && !await saveSettings()) return;
     if (step < TOTAL_STEPS - 1) setStep(s => s + 1);
   };
 
   const handleComplete = async () => {
+    if (savingRef.current || completingRef.current) return;
+    completingRef.current = true;
     try {
       await updateSetupStatus({complete:true});
       onClose();
     } catch (err) {
       showStatusMessage(t('setupWizard.saveFailed', {error:(err as Error).message}), 'error');
+    } finally {
+      completingRef.current = false;
     }
   };
 
   const isLastDataStep = step === TOTAL_STEPS - 2;
   const isConfirmStep  = step === TOTAL_STEPS - 1;
+  const dialogRef = useRef<HTMLDivElement>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+  const handleCompleteRef = useRef(handleComplete);
+  const savingRef = useRef(saving);
+  const completingRef = useRef(false);
+  savingRef.current = saving;
+  handleCompleteRef.current = handleComplete;
+  const dialogTitleId = useId();
+
+  useEffect(() => {
+    previousFocusRef.current = document.activeElement as HTMLElement | null;
+    dialogRef.current?.focus();
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        if (savingRef.current || completingRef.current) return;
+        void handleCompleteRef.current();
+        return;
+      }
+      if (e.key !== 'Tab' || !dialogRef.current) return;
+
+      const focusable = dialogRef.current.querySelectorAll<HTMLElement>(
+        'a[href], area[href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), button:not([disabled]), iframe, object, embed, [contenteditable], [tabindex]:not([tabindex="-1"])'
+      );
+      if (focusable.length === 0) {
+        e.preventDefault();
+        dialogRef.current.focus();
+        return;
+      }
+
+      const first = focusable[0]!;
+      const last = focusable[focusable.length - 1]!;
+      const active = document.activeElement as HTMLElement | null;
+
+      if (e.shiftKey) {
+        if (active === first || active === dialogRef.current || active === stepHeadingRef.current) {
+          e.preventDefault();
+          last.focus();
+        }
+      } else if (active === last) {
+        e.preventDefault();
+        first.focus();
+      }
+    };
+
+    document.addEventListener('keydown', handleKeyDown);
+    return () => {
+      document.removeEventListener('keydown', handleKeyDown);
+      previousFocusRef.current?.focus();
+    };
+  }, []);
+
+  const stepHeadingRef = useRef<HTMLHeadingElement>(null);
+
+  useEffect(() => {
+    stepHeadingRef.current?.focus();
+  }, [step]);
+
+  const stepTitle =
+    step === 0 ? t('setupWizard.welcomeTitle')
+    : step === 1 ? t('setupWizard.storageTitle')
+    : step === 2 ? t('setupWizard.performanceTitle')
+    : t('setupWizard.completeTitle');
 
   return (
     <div data-testid="setup-wizard" class="app-modal-overlay app-modal-overlay--dialog fixed inset-0 flex items-center justify-center bg-black/60 backdrop-blur-sm p-4">
-      <div class="bg-card text-card-foreground rounded-2xl shadow-2xl w-full max-w-lg p-8">
+      <div
+        ref={dialogRef}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={dialogTitleId}
+        tabIndex={-1}
+        class="bg-card text-card-foreground rounded-2xl shadow-2xl w-full max-w-lg p-8 max-h-[calc(100vh-2rem)] overflow-y-auto"
+      >
+        <h2 id={dialogTitleId} ref={stepHeadingRef} tabIndex={-1} class="sr-only">{stepTitle}</h2>
         {step === 0 && <WelcomeStep />}
         {step === 1 && <StorageStep     form={form} onChange={handleChange} />}
         {step === 2 && <PerformanceStep form={form} onChange={handleChange} cpuCores={cpuCores} maxStreamsCeiling={maxStreamsCeiling} />}

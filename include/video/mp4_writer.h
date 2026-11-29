@@ -13,6 +13,10 @@
 #define MP4_WRITER_H
 
 #include <stddef.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include <stdatomic.h>
+#include <time.h>
 #include <libavformat/avformat.h>
 #include <pthread.h>
 #include "core/config.h"  // For MAX_PATH_LENGTH and MAX_STREAM_NAME
@@ -51,14 +55,14 @@ struct mp4_writer {
     AVRational time_base;     // Video stream timebase
     int is_initialized;
     time_t creation_time;
-    time_t last_packet_time;  // Time when the last packet/activity heartbeat was observed
+    atomic_int_fast64_t last_packet_time;  // Cross-thread packet/activity heartbeat
     mp4_audio_state_t audio;  // Audio state - completely separate from video
     pthread_mutex_t mutex;    // Mutex to protect video state
     uint64_t current_recording_id; // ID of the current recording in the database
     storage_placement_t placement; // Target identity chosen for this segment
 
     // Segment-related fields
-    int segment_duration;     // Duration of each segment in seconds
+    atomic_int segment_duration; // Duration of each segment in seconds
     time_t last_rotation_time;// Time of the last rotation
     int waiting_for_keyframe; // Flag indicating if we're waiting for a keyframe to rotate
     int is_rotating;          // Flag indicating if rotation is in progress
@@ -73,7 +77,11 @@ struct mp4_writer {
     bool start_time_corrected;
 
     // RTSP thread context
+    // Protects publication, inspection, and teardown of thread_ctx. A stop
+    // holds this through join so another stopper waits for worker exit.
+    pthread_mutex_t thread_mutex;
     mp4_writer_thread_t *thread_ctx;  // Changed from void* to proper type
+    bool thread_closing;              // Close has begun; reject new readers
 
     // Shutdown coordination
     int shutdown_component_id; // ID assigned by the shutdown coordinator
@@ -117,7 +125,14 @@ mp4_writer_t *mp4_writer_create(const char *output_path, const char *stream_name
 int mp4_writer_write_packet(mp4_writer_t *writer, const AVPacket *pkt, const AVStream *input_stream);
 
 /**
- * Safely add audio stream to MP4 writer
+ * Safely add an audio stream to the MP4 writer.
+ *
+ * Initialization/lifecycle restriction:
+ * This must be called during writer setup, before the container header is
+ * written (avformat_write_header()) and before packet writing begins.
+ * Calling this after header writing has started is invalid for MP4 muxing;
+ * in that case this function returns a negative error and does not add or
+ * modify the output audio stream configuration.
  *
  * @param writer The MP4 writer instance
  * @param codec_params Codec parameters for the audio stream
@@ -132,6 +147,8 @@ int mp4_writer_add_audio_stream(mp4_writer_t *writer, const AVCodecParameters *c
  *
  * @param writer The MP4 writer instance
  */
+// The caller must own the writer and prevent new API calls once close begins.
+// A concurrent stop already in progress is joined before resources are freed.
 void mp4_writer_close(mp4_writer_t *writer);
 
 /**
@@ -160,7 +177,7 @@ void mp4_writer_set_audio(mp4_writer_t *writer, int enable);
  */
 void mp4_writer_set_segment_duration(mp4_writer_t *writer, int segment_duration);
 
-// Rotation is now handled entirely by the writer thread in mp4_writer_rtsp.c
+// Rotation is now handled entirely by the writer thread in src/video/mp4_writer_thread.c
 
 /**
  * Start a recording thread that reads from the RTSP stream and writes to the MP4 file

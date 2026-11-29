@@ -78,6 +78,10 @@ test('settings preserve zero, mask credentials, and reject invalid formats befor
  expect(denied.response.status).toBe(400);expect(readFileSync(config)).toEqual(before);
  const result=await ok(server,'/api/settings',admin,'POST',{default_detection_threshold:0,mqtt_password:'fixture-mqtt-secret',turn_password:'fixture-turn-secret'});
  valid('SystemSettingsSaved',result);expect(result.success).toBe(true);
+ const persisted=readFileSync(config,'utf8');
+ expect(/^detection_threshold = 0\b/m.test(persisted)).toBe(true);
+ expect(/^password = fixture-mqtt-secret$/m.test(persisted)).toBe(true);
+ expect(/^turn_password = fixture-turn-secret$/m.test(persisted)).toBe(true);
  const settings=await ok(server,'/api/settings');valid('SystemSettings',settings);
  expect(settings.default_detection_threshold).toBe(0);expect(settings.mqtt_password).toBe('********');expect(settings.turn_password).toBe('********');
  expect(JSON.stringify(settings)).not.toContain('fixture-mqtt-secret');expect(JSON.stringify(settings)).not.toContain('fixture-turn-secret');
@@ -87,7 +91,15 @@ test('settings preserve zero, mask credentials, and reject invalid formats befor
 test('workspace preferences belong to the interactive owner and do not grant camera access',async({server})=>{
  const before=await ok(server,'/api/ui/workspaces');valid('WorkspacesResponse',before);
  const updated=await ok(server,'/api/ui/workspaces',viewer,'PUT',{workspaces:{'live.navigator':false,investigation:false}});valid('WorkspacesResponse',updated);
- expect(updated.workspaces.every((w:{visible:boolean})=>!w.visible)).toBe(true);
+ const updatedLiveNavigator=updated.workspaces.find((w:{key:string;visible:boolean})=>w.key==='live.navigator');
+ const updatedInvestigation=updated.workspaces.find((w:{key:string;visible:boolean})=>w.key==='investigation');
+ expect(updatedLiveNavigator).toBeDefined();expect(updatedLiveNavigator?.visible).toBe(false);
+ expect(updatedInvestigation).toBeDefined();expect(updatedInvestigation?.visible).toBe(false);
+ const persisted=await ok(server,'/api/ui/workspaces',viewer);valid('WorkspacesResponse',persisted);
+ const persistedLiveNavigator=persisted.workspaces.find((w:{key:string;visible:boolean})=>w.key==='live.navigator');
+ const persistedInvestigation=persisted.workspaces.find((w:{key:string;visible:boolean})=>w.key==='investigation');
+ expect(persistedLiveNavigator).toBeDefined();expect(persistedLiveNavigator?.visible).toBe(false);
+ expect(persistedInvestigation).toBeDefined();expect(persistedInvestigation?.visible).toBe(false);
  expect(await ok(server,'/api/ui/workspaces')).toEqual(before);
  const scoped=await token(server);const view=await ok(server,'/api/ui/workspaces',scoped);valid('WorkspacesResponse',view);expect(view.configurable).toBe(false);
  expect((await wire(server,'/api/ui/workspaces',scoped,'PUT',{workspaces:{'live.navigator':false}})).response.status).toBe(403);
@@ -111,15 +123,24 @@ test('public health variants hide unauthorized cameras and completed bootstrap r
 
 test('backup creates parseable private bytes only in an owned web root',async()=>{
  const webRoot=mkdtempSync(path.join(tmpdir(),'lightnvr-system-contract-'));
- const server=await startFixture({webRoot});
+ let server: Awaited<ReturnType<typeof startFixture>>|undefined;
  try {
+  server=await startFixture({webRoot});
   const result=await ok(server,'/api/system/backup',admin,'POST');valid('SystemBackupCreated',result);
   expect(result.backupUrl).toBe(`/backups/${result.filename}`);
   expect(path.basename(result.filename)).toBe(result.filename);
+  expect((await server.request(result.backupUrl,{principal:'anonymous'})).status).toBe(401);
+  expect((await server.request(result.backupUrl,{principal:'viewer'})).status).toBe(403);
   const file=path.join(webRoot,'backups',result.filename),bytes=readFileSync(file);
+  const download=await server.request(result.backupUrl,{principal:'admin'});
+  expect(download.status).toBe(200);
+  expect(Buffer.from(await download.arrayBuffer())).toEqual(bytes);
   expect(JSON.parse(bytes.toString())).toEqual(expect.any(Object));
   expect(statSync(file).mode&0o777).toBe(0o600);expect(readdirSync(path.dirname(file))).toEqual([result.filename]);
- } finally {await server.stop();rmSync(webRoot,{recursive:true,force:true});}
+ } finally {
+  try {if(server)await server.stop();}
+  finally {rmSync(webRoot,{recursive:true,force:true});}
+ }
 });
 
 
@@ -136,15 +157,31 @@ test('setup discovery follows the current bootstrap state and global policy',asy
 
 test('restart and shutdown acknowledgments are followed by actual owned-process outcomes',async()=>{
  const server=await startFixture();
+ let expectedExitCode=0;
  try {
   const before=readFileSync(server.logPath,'utf8');
   valid('SystemActionAccepted',await ok(server,'/api/system/restart',admin,'POST'));
   await expect.poll(()=>readFileSync(server.logPath,'utf8').slice(before.length),{timeout:30000}).toMatch(/Restart requested in (native|container) mode/);
   const after=readFileSync(server.logPath,'utf8').slice(before.length);
   if(after.includes('native mode')){
+   // Keep the pre-request baseline: re-exec may finish before this first poll.
+   await expect.poll(()=>readFileSync(server.logPath,'utf8').slice(before.length),{timeout:30000})
+    .toMatch(new RegExp(`Restart requested in native mode[\\s\\S]*libuv_server_start: Listening on 127\\.0\\.0\\.1:${server.port}`));
    await expect.poll(async()=>{try{return (await server.request('/api/system/status')).status;}catch{return 0;}},{timeout:30000}).toBe(200);
    valid('SystemActionAccepted',await ok(server,'/api/system/shutdown',admin,'POST'));
+  } else {
+   expectedExitCode=75; // Container restart asks the orchestrator to relaunch us.
   }
+  await expect.poll(()=>{try{process.kill(server.pid,0);return true;}catch{return false;}},{timeout:30000}).toBe(false);
+ } finally {await server.stop({expectedExitCode});}
+});
+
+test('shutdown acknowledgment is followed by process exit in any runtime mode',async()=>{
+ const server=await startFixture();
+ try {
+  const before=readFileSync(server.logPath,'utf8');
+  valid('SystemActionAccepted',await ok(server,'/api/system/shutdown',admin,'POST'));
+  await expect.poll(()=>readFileSync(server.logPath,'utf8').slice(before.length),{timeout:30000}).toMatch(/System shutdown requested via API/);
   await expect.poll(()=>{try{process.kill(server.pid,0);return true;}catch{return false;}},{timeout:30000}).toBe(false);
  } finally {await server.stop();}
 });

@@ -40,6 +40,14 @@ unsafe extern "C" {
         async_cb: uv_async_cb,
     ) -> ::core::ffi::c_int;
     unsafe fn uv_async_send(r#async: *mut uv_async_t) -> ::core::ffi::c_int;
+    unsafe fn uv_timer_init(_: *mut uv_loop_t, handle: *mut uv_timer_t) -> ::core::ffi::c_int;
+    unsafe fn uv_timer_start(
+        handle: *mut uv_timer_t,
+        cb: uv_timer_cb,
+        timeout: uint64_t,
+        repeat: uint64_t,
+    ) -> ::core::ffi::c_int;
+    unsafe fn uv_timer_stop(handle: *mut uv_timer_t) -> ::core::ffi::c_int;
     unsafe fn uv_ip4_addr(
         ip: *const ::core::ffi::c_char,
         port: ::core::ffi::c_int,
@@ -115,6 +123,7 @@ unsafe extern "C" {
         __src: *const ::core::ffi::c_void,
         __n: size_t,
     ) -> *mut ::core::ffi::c_void;
+    unsafe fn strlen(__s: *const ::core::ffi::c_char) -> size_t;
     unsafe fn getenv(__name: *const ::core::ffi::c_char) -> *mut ::core::ffi::c_char;
     unsafe fn setenv(
         __name: *const ::core::ffi::c_char,
@@ -598,6 +607,37 @@ pub union C2Rust_Unnamed_9 {
     pub reserved: [*mut ::core::ffi::c_void; 4],
 }
 pub type uv_tcp_t = uv_tcp_s;
+#[derive(Copy, Clone)]
+#[repr(C)]
+pub struct uv_timer_s {
+    pub data: *mut ::core::ffi::c_void,
+    pub r#loop: *mut uv_loop_t,
+    pub r#type: uv_handle_type,
+    pub close_cb: uv_close_cb,
+    pub handle_queue: uv__queue,
+    pub u: C2Rust_Unnamed_11,
+    pub next_closing: *mut uv_handle_t,
+    pub flags: ::core::ffi::c_uint,
+    pub timer_cb: uv_timer_cb,
+    pub node: C2Rust_Unnamed_10,
+    pub timeout: uint64_t,
+    pub repeat: uint64_t,
+    pub start_id: uint64_t,
+}
+#[derive(Copy, Clone)]
+#[repr(C)]
+pub union C2Rust_Unnamed_10 {
+    pub heap: [*mut ::core::ffi::c_void; 3],
+    pub queue: uv__queue,
+}
+pub type uv_timer_cb = Option<unsafe extern "C" fn(*mut uv_timer_t) -> ()>;
+pub type uv_timer_t = uv_timer_s;
+#[derive(Copy, Clone)]
+#[repr(C)]
+pub union C2Rust_Unnamed_11 {
+    pub fd: ::core::ffi::c_int,
+    pub reserved: [*mut ::core::ffi::c_void; 4],
+}
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(transparent)]
 pub struct uv_run_mode(pub ::core::ffi::c_uint);
@@ -609,6 +649,7 @@ impl uv_run_mode {
 pub type uv_walk_cb =
     Option<unsafe extern "C" fn(*mut uv_handle_t, *mut ::core::ffi::c_void) -> ()>;
 pub type uv_thread_cb = Option<unsafe extern "C" fn(*mut ::core::ffi::c_void) -> ()>;
+pub type atomic_bool = bool;
 #[derive(Copy, Clone)]
 #[repr(C)]
 pub struct system_health_policy_settings_t {
@@ -860,6 +901,7 @@ pub struct http_request_t {
     pub headers: [http_header_t; 50],
     pub num_headers: ::core::ffi::c_int,
     pub client_ip: [::core::ffi::c_char; 64],
+    pub is_tls: bool,
     pub request_id: [::core::ffi::c_char; 65],
     pub user_data: *mut ::core::ffi::c_void,
 }
@@ -903,13 +945,13 @@ pub struct http_server_config_t {
 pub struct http_server {
     pub config: http_server_config_t,
     pub running: bool,
-    pub handlers: *mut C2Rust_Unnamed_10,
+    pub handlers: *mut C2Rust_Unnamed_12,
     pub handler_count: ::core::ffi::c_int,
     pub handler_capacity: ::core::ffi::c_int,
 }
 #[derive(Copy, Clone)]
 #[repr(C)]
-pub struct C2Rust_Unnamed_10 {
+pub struct C2Rust_Unnamed_12 {
     pub path: [::core::ffi::c_char; 256],
     pub method: [::core::ffi::c_char; 16],
     pub handler: request_handler_t,
@@ -924,33 +966,20 @@ pub struct libuv_server {
     pub listener: uv_tcp_t,
     pub stop_async: uv_async_t,
     pub config: http_server_config_t,
-    pub running: bool,
+    pub running: atomic_bool,
     pub owns_loop: bool,
-    pub shutting_down: bool,
-    pub handlers: *mut C2Rust_Unnamed_11,
+    pub shutting_down: atomic_bool,
+    pub handlers: *mut C2Rust_Unnamed_13,
     pub handler_count: ::core::ffi::c_int,
     pub handler_capacity: ::core::ffi::c_int,
     pub tls_ctx: *mut ::core::ffi::c_void,
     pub thread: uv_thread_t,
-    pub thread_running: bool,
+    pub thread_running: atomic_bool,
+    pub thread_joinable: atomic_bool,
+    pub init_close_pending: ::core::ffi::c_uint,
+    pub connections: *mut libuv_connection,
+    pub destroy_pending: bool,
 }
-#[derive(Copy, Clone)]
-#[repr(C)]
-pub struct C2Rust_Unnamed_11 {
-    pub path: [::core::ffi::c_char; 256],
-    pub method: [::core::ffi::c_char; 16],
-    pub handler: request_handler_t,
-}
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[repr(transparent)]
-pub struct log_level_t(pub ::core::ffi::c_uint);
-impl log_level_t {
-    pub const LOG_LEVEL_ERROR: Self = Self(0);
-    pub const LOG_LEVEL_WARN: Self = Self(1);
-    pub const LOG_LEVEL_INFO: Self = Self(2);
-    pub const LOG_LEVEL_DEBUG: Self = Self(3);
-}
-pub type libuv_connection_t = libuv_connection;
 #[derive(Copy, Clone)]
 #[repr(C)]
 pub struct libuv_connection {
@@ -963,9 +992,11 @@ pub struct libuv_connection {
     pub settings: llhttp_settings_t,
     pub request: http_request_t,
     pub response: http_response_t,
-    pub body_offset: size_t,
-    pub body_present: bool,
+    pub body_capacity: size_t,
+    pub unread_bytes: size_t,
     pub server: *mut libuv_server_t,
+    pub server_next: *mut libuv_connection,
+    pub server_prev: *mut libuv_connection,
     pub tls_session: *mut ::core::ffi::c_void,
     pub headers_complete: bool,
     pub message_complete: bool,
@@ -974,6 +1005,7 @@ pub struct libuv_connection {
     pub keep_alive: bool,
     pub requests_handled: ::core::ffi::c_int,
     pub async_response_pending: bool,
+    pub file_serve_refs: ::core::ffi::c_uint,
     pub handler_on_worker: bool,
     pub close_completed: bool,
     pub go2rtc_websocket: *mut ::core::ffi::c_void,
@@ -992,6 +1024,29 @@ impl write_complete_action_t {
     pub const WRITE_ACTION_KEEP_ALIVE: Self = Self(1);
     pub const WRITE_ACTION_CLOSE: Self = Self(2);
 }
+#[derive(Copy, Clone)]
+#[repr(C)]
+pub struct C2Rust_Unnamed_13 {
+    pub path: [::core::ffi::c_char; 256],
+    pub method: [::core::ffi::c_char; 16],
+    pub handler: request_handler_t,
+}
+#[derive(Copy, Clone)]
+#[repr(C)]
+pub struct server_handle_scan_t {
+    pub server: *const libuv_server_t,
+    pub present: bool,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct log_level_t(pub ::core::ffi::c_uint);
+impl log_level_t {
+    pub const LOG_LEVEL_ERROR: Self = Self(0);
+    pub const LOG_LEVEL_WARN: Self = Self(1);
+    pub const LOG_LEVEL_INFO: Self = Self(2);
+    pub const LOG_LEVEL_DEBUG: Self = Self(3);
+}
+pub type libuv_connection_t = libuv_connection;
 pub type libuv_tls_context_t = libuv_tls_context;
 pub const PF_INET: ::core::ffi::c_int = 2 as ::core::ffi::c_int;
 pub const PF_INET6: ::core::ffi::c_int = 10 as ::core::ffi::c_int;
@@ -1000,6 +1055,125 @@ pub const AF_INET6: ::core::ffi::c_int = PF_INET6;
 pub const LOG_COMPONENT: [::core::ffi::c_char; 5] =
     unsafe { ::core::mem::transmute::<[u8; 5], [::core::ffi::c_char; 5]>(*b"HTTP\0") };
 pub const INITIAL_HANDLER_CAPACITY: ::core::ffi::c_int = 32 as ::core::ffi::c_int;
+unsafe extern "C" fn free_failed_init(mut server: *mut libuv_server_t) {
+    if (*server).owns_loop {
+        let mut rc: ::core::ffi::c_int = uv_loop_close((*server).r#loop);
+        if rc != 0 as ::core::ffi::c_int {
+            _log_message_ctx(
+                log_level_t::LOG_LEVEL_ERROR,
+                LOG_COMPONENT.as_ptr(),
+                _log_stream_name,
+                b"libuv_server_init: Failed to close event loop: %s\0".as_ptr()
+                    as *const ::core::ffi::c_char,
+                uv_strerror(rc),
+            );
+            return;
+        }
+        safe_free((*server).r#loop as *mut ::core::ffi::c_void);
+    }
+    libuv_tls_context_free((*server).tls_ctx as *mut libuv_tls_context_t);
+    safe_free(server as *mut ::core::ffi::c_void);
+}
+unsafe extern "C" fn failed_init_close_cb(mut handle: *mut uv_handle_t) {
+    let mut server: *mut libuv_server_t = (*handle).data as *mut libuv_server_t;
+    (*server).init_close_pending = (*server).init_close_pending.wrapping_sub(1);
+    if (*server).init_close_pending == 0 as ::core::ffi::c_uint && !(*server).owns_loop {
+        free_failed_init(server);
+    }
+}
+unsafe extern "C" fn close_failed_init_handles(
+    mut server: *mut libuv_server_t,
+    mut close_async: bool,
+) {
+    (*server).init_close_pending = (if close_async as ::core::ffi::c_int != 0 {
+        2 as ::core::ffi::c_int
+    } else {
+        1 as ::core::ffi::c_int
+    }) as ::core::ffi::c_uint;
+    uv_close(
+        &raw mut (*server).listener as *mut uv_handle_t,
+        Some(failed_init_close_cb as unsafe extern "C" fn(*mut uv_handle_t) -> ()),
+    );
+    if close_async {
+        uv_close(
+            &raw mut (*server).stop_async as *mut uv_handle_t,
+            Some(failed_init_close_cb as unsafe extern "C" fn(*mut uv_handle_t) -> ()),
+        );
+    }
+    if (*server).owns_loop {
+        while (*server).init_close_pending > 0 as ::core::ffi::c_uint {
+            uv_run((*server).r#loop, uv_run_mode::UV_RUN_DEFAULT);
+        }
+        free_failed_init(server);
+    }
+}
+unsafe extern "C" fn scan_server_handles_cb(
+    mut handle: *mut uv_handle_t,
+    mut arg: *mut ::core::ffi::c_void,
+) {
+    let mut scan: *mut server_handle_scan_t = arg as *mut server_handle_scan_t;
+    if handle == &raw const (*(*scan).server).listener as *mut uv_handle_t
+        || handle == &raw const (*(*scan).server).stop_async as *mut uv_handle_t
+    {
+        (*scan).present = r#true != 0;
+    }
+}
+unsafe extern "C" fn drain_server_handles(
+    mut r#loop: *mut uv_loop_t,
+    mut server: *const libuv_server_t,
+) {
+    let mut scan: server_handle_scan_t = server_handle_scan_t {
+        server: server,
+        present: r#false != 0,
+    };
+    loop {
+        uv_run(r#loop, uv_run_mode::UV_RUN_NOWAIT);
+        scan.present = r#false != 0;
+        uv_walk(
+            r#loop,
+            Some(
+                scan_server_handles_cb
+                    as unsafe extern "C" fn(*mut uv_handle_t, *mut ::core::ffi::c_void) -> (),
+            ),
+            &raw mut scan as *mut ::core::ffi::c_void,
+        );
+        if !scan.present {
+            break;
+        }
+    }
+}
+unsafe extern "C" fn shared_destroy_timer_closed(mut handle: *mut uv_handle_t) {
+    safe_free(handle as *mut ::core::ffi::c_void);
+}
+unsafe extern "C" fn shared_destroy_check_cb(mut handle: *mut uv_timer_t) {
+    let mut server: *mut libuv_server_t = (*handle).data as *mut libuv_server_t;
+    let mut scan: server_handle_scan_t = server_handle_scan_t {
+        server: server,
+        present: r#false != 0,
+    };
+    uv_walk(
+        (*server).r#loop,
+        Some(
+            scan_server_handles_cb
+                as unsafe extern "C" fn(*mut uv_handle_t, *mut ::core::ffi::c_void) -> (),
+        ),
+        &raw mut scan as *mut ::core::ffi::c_void,
+    );
+    if scan.present as ::core::ffi::c_int != 0 || !(*server).connections.is_null() {
+        return;
+    }
+    uv_timer_stop(handle);
+    uv_close(
+        handle as *mut uv_handle_t,
+        Some(shared_destroy_timer_closed as unsafe extern "C" fn(*mut uv_handle_t) -> ()),
+    );
+    safe_free((*server).handlers as *mut ::core::ffi::c_void);
+    if !(*server).tls_ctx.is_null() {
+        libuv_tls_context_free((*server).tls_ctx as *mut libuv_tls_context_t);
+        httpd_set_secure_cookies(r#false != 0);
+    }
+    safe_free(server as *mut ::core::ffi::c_void);
+}
 unsafe extern "C" fn stop_async_cb(mut handle: *mut uv_async_t) {
     let mut server: *mut libuv_server_t = (*handle).data as *mut libuv_server_t;
     if !server.is_null() {
@@ -1013,7 +1187,9 @@ unsafe extern "C" fn stop_async_cb(mut handle: *mut uv_async_t) {
         if uv_is_closing(&raw mut (*server).listener as *mut uv_handle_t) == 0 {
             uv_close(&raw mut (*server).listener as *mut uv_handle_t, None);
         }
-        uv_stop((*server).r#loop);
+        if (*server).owns_loop {
+            uv_stop((*server).r#loop);
+        }
     }
 }
 unsafe extern "C" fn libuv_server_init_internal(
@@ -1070,6 +1246,10 @@ unsafe extern "C" fn libuv_server_init_internal(
         );
         return ::core::ptr::null_mut::<http_server_t>();
     }
+    *&raw mut (*server).running = r#false != 0;
+    *&raw mut (*server).shutting_down = r#false != 0;
+    *&raw mut (*server).thread_running = r#false != 0;
+    *&raw mut (*server).thread_joinable = r#false != 0;
     memcpy(
         &raw mut (*server).config as *mut ::core::ffi::c_void,
         config as *const ::core::ffi::c_void,
@@ -1078,12 +1258,14 @@ unsafe extern "C" fn libuv_server_init_internal(
     if (*config).ssl_enabled {
         if !libuv_tls_compiled_in() {
             _log_message_ctx(
-                log_level_t::LOG_LEVEL_WARN,
+                log_level_t::LOG_LEVEL_ERROR,
                 LOG_COMPONENT.as_ptr(),
                 _log_stream_name,
-                b"libuv_server_init: ssl_enabled is set but this build has no TLS support (rebuild with -DENABLE_SSL=ON); serving plain HTTP\0"
+                b"libuv_server_init: ssl_enabled is set but this build has no TLS support (rebuild with -DENABLE_SSL=ON); refusing to start\0"
                     .as_ptr() as *const ::core::ffi::c_char,
             );
+            safe_free(server as *mut ::core::ffi::c_void);
+            return ::core::ptr::null_mut::<http_server_t>();
         } else {
             (*server).tls_ctx = libuv_tls_context_create(
                 &raw const (*config).cert_path as *const ::core::ffi::c_char,
@@ -1115,6 +1297,7 @@ unsafe extern "C" fn libuv_server_init_internal(
                 b"libuv_server_init: Failed to allocate event loop\0".as_ptr()
                     as *const ::core::ffi::c_char,
             );
+            libuv_tls_context_free((*server).tls_ctx as *mut libuv_tls_context_t);
             safe_free(server as *mut ::core::ffi::c_void);
             return ::core::ptr::null_mut::<http_server_t>();
         }
@@ -1127,6 +1310,7 @@ unsafe extern "C" fn libuv_server_init_internal(
                     as *const ::core::ffi::c_char,
             );
             safe_free((*server).r#loop as *mut ::core::ffi::c_void);
+            libuv_tls_context_free((*server).tls_ctx as *mut libuv_tls_context_t);
             safe_free(server as *mut ::core::ffi::c_void);
             return ::core::ptr::null_mut::<http_server_t>();
         }
@@ -1162,20 +1346,14 @@ unsafe extern "C" fn libuv_server_init_internal(
             b"libuv_server_init: Failed to initialize async handle\0".as_ptr()
                 as *const ::core::ffi::c_char,
         );
-        uv_close(&raw mut (*server).listener as *mut uv_handle_t, None);
-        if (*server).owns_loop {
-            uv_loop_close((*server).r#loop);
-            safe_free((*server).r#loop as *mut ::core::ffi::c_void);
-        }
-        libuv_tls_context_free((*server).tls_ctx as *mut libuv_tls_context_t);
-        safe_free(server as *mut ::core::ffi::c_void);
+        close_failed_init_handles(server, r#false != 0);
         return ::core::ptr::null_mut::<http_server_t>();
     }
     (*server).stop_async.data = server as *mut ::core::ffi::c_void;
     (*server).handlers = safe_calloc(
         INITIAL_HANDLER_CAPACITY as size_t,
-        ::core::mem::size_of::<C2Rust_Unnamed_11>(),
-    ) as *mut C2Rust_Unnamed_11;
+        ::core::mem::size_of::<C2Rust_Unnamed_13>(),
+    ) as *mut C2Rust_Unnamed_13;
     if (*server).handlers.is_null() {
         _log_message_ctx(
             log_level_t::LOG_LEVEL_ERROR,
@@ -1184,13 +1362,7 @@ unsafe extern "C" fn libuv_server_init_internal(
             b"libuv_server_init: Failed to allocate handler registry\0".as_ptr()
                 as *const ::core::ffi::c_char,
         );
-        uv_close(&raw mut (*server).listener as *mut uv_handle_t, None);
-        if (*server).owns_loop {
-            uv_loop_close((*server).r#loop);
-            safe_free((*server).r#loop as *mut ::core::ffi::c_void);
-        }
-        libuv_tls_context_free((*server).tls_ctx as *mut libuv_tls_context_t);
-        safe_free(server as *mut ::core::ffi::c_void);
+        close_failed_init_handles(server, r#true != 0);
         return ::core::ptr::null_mut::<http_server_t>();
     }
     (*server).handler_capacity = INITIAL_HANDLER_CAPACITY;
@@ -1252,58 +1424,6 @@ pub unsafe extern "C" fn libuv_server_get_loop(mut handle: http_server_handle_t)
         ::core::ptr::null_mut::<uv_loop_t>()
     };
 }
-unsafe extern "C" fn libuv_server_reset_loop(
-    mut server: *mut libuv_server_t,
-) -> ::core::ffi::c_int {
-    _log_message_ctx(
-        log_level_t::LOG_LEVEL_INFO,
-        LOG_COMPONENT.as_ptr(),
-        _log_stream_name,
-        b"libuv_server_reset_loop: Attempting to recycle the event loop\0".as_ptr()
-            as *const ::core::ffi::c_char,
-    );
-    let mut close_result: ::core::ffi::c_int = uv_loop_close((*server).r#loop);
-    if close_result != 0 as ::core::ffi::c_int {
-        let mut active_handles: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
-        uv_walk(
-            (*server).r#loop,
-            Some(
-                count_handles_cb
-                    as unsafe extern "C" fn(*mut uv_handle_t, *mut ::core::ffi::c_void) -> (),
-            ),
-            &raw mut active_handles as *mut ::core::ffi::c_void,
-        );
-        _log_message_ctx(
-            log_level_t::LOG_LEVEL_ERROR,
-            LOG_COMPONENT.as_ptr(),
-            _log_stream_name,
-            b"libuv_server_reset_loop: Refusing to abandon a busy event loop (close returned %d (%s); %d active handles). In-flight thread-pool work still references it -- recycling now would crash the process when that work completes. Leaving the loop intact.\0"
-                .as_ptr() as *const ::core::ffi::c_char,
-            close_result,
-            uv_strerror(close_result),
-            active_handles,
-        );
-        return -1 as ::core::ffi::c_int;
-    }
-    if uv_loop_init((*server).r#loop) != 0 as ::core::ffi::c_int {
-        _log_message_ctx(
-            log_level_t::LOG_LEVEL_ERROR,
-            LOG_COMPONENT.as_ptr(),
-            _log_stream_name,
-            b"libuv_server_reset_loop: Failed to re-initialize event loop\0".as_ptr()
-                as *const ::core::ffi::c_char,
-        );
-        return -1 as ::core::ffi::c_int;
-    }
-    _log_message_ctx(
-        log_level_t::LOG_LEVEL_INFO,
-        LOG_COMPONENT.as_ptr(),
-        _log_stream_name,
-        b"libuv_server_reset_loop: Event loop recycled successfully\0".as_ptr()
-            as *const ::core::ffi::c_char,
-    );
-    return 0 as ::core::ffi::c_int;
-}
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn libuv_server_start(
     mut handle: http_server_handle_t,
@@ -1312,7 +1432,22 @@ pub unsafe extern "C" fn libuv_server_start(
     if server.is_null() {
         return -1 as ::core::ffi::c_int;
     }
-    ::core::ptr::write_volatile(&raw mut (*server).shutting_down, r#false != 0);
+    if ::core::sync::atomic::AtomicBool::from_ptr(&raw mut (*server).running).load(::core::sync::atomic::Ordering::SeqCst) as ::core::ffi::c_int
+        != 0
+        || ::core::sync::atomic::AtomicBool::from_ptr(&raw mut (*server).thread_joinable).load(::core::sync::atomic::Ordering::SeqCst) as ::core::ffi::c_int
+            != 0
+        || (*server).destroy_pending as ::core::ffi::c_int != 0
+    {
+        _log_message_ctx(
+            log_level_t::LOG_LEVEL_ERROR,
+            LOG_COMPONENT.as_ptr(),
+            _log_stream_name,
+            b"libuv_server_start: Server is already running or stop has not completed\0".as_ptr()
+                as *const ::core::ffi::c_char,
+        );
+        return -1 as ::core::ffi::c_int;
+    }
+    (*server).shutting_down = r#false != 0;
     let mut need_reinit: bool = uv_is_closing(&raw mut (*server).listener as *mut uv_handle_t) != 0
         || uv_is_closing(&raw mut (*server).stop_async as *mut uv_handle_t) != 0;
     if need_reinit {
@@ -1323,46 +1458,27 @@ pub unsafe extern "C" fn libuv_server_start(
             b"libuv_server_start: Handles are closed, reinitializing\0".as_ptr()
                 as *const ::core::ffi::c_char,
         );
-        let mut wait_count: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
-        while (uv_is_closing(&raw mut (*server).listener as *mut uv_handle_t) != 0
-            || uv_is_closing(&raw mut (*server).stop_async as *mut uv_handle_t) != 0)
-            && wait_count < 100 as ::core::ffi::c_int
-        {
-            uv_run((*server).r#loop, uv_run_mode::UV_RUN_NOWAIT);
-            usleep(10000 as __useconds_t);
-            wait_count += 1;
-        }
-        if uv_is_closing(&raw mut (*server).listener as *mut uv_handle_t) != 0
-            || uv_is_closing(&raw mut (*server).stop_async as *mut uv_handle_t) != 0
-        {
+        let mut scan: server_handle_scan_t = server_handle_scan_t {
+            server: server,
+            present: r#false != 0,
+        };
+        uv_walk(
+            (*server).r#loop,
+            Some(
+                scan_server_handles_cb
+                    as unsafe extern "C" fn(*mut uv_handle_t, *mut ::core::ffi::c_void) -> (),
+            ),
+            &raw mut scan as *mut ::core::ffi::c_void,
+        );
+        if scan.present {
             _log_message_ctx(
-                log_level_t::LOG_LEVEL_WARN,
+                log_level_t::LOG_LEVEL_ERROR,
                 LOG_COMPONENT.as_ptr(),
                 _log_stream_name,
-                b"libuv_server_start: Handles still closing after timeout, creating fresh event loop\0"
-                    .as_ptr() as *const ::core::ffi::c_char,
+                b"libuv_server_start: Cannot reuse handles before close callbacks finish\0".as_ptr()
+                    as *const ::core::ffi::c_char,
             );
-            if (*server).owns_loop {
-                if libuv_server_reset_loop(server) != 0 as ::core::ffi::c_int {
-                    _log_message_ctx(
-                        log_level_t::LOG_LEVEL_ERROR,
-                        LOG_COMPONENT.as_ptr(),
-                        _log_stream_name,
-                        b"libuv_server_start: Failed to create fresh event loop\0".as_ptr()
-                            as *const ::core::ffi::c_char,
-                    );
-                    return -1 as ::core::ffi::c_int;
-                }
-            } else {
-                _log_message_ctx(
-                    log_level_t::LOG_LEVEL_ERROR,
-                    LOG_COMPONENT.as_ptr(),
-                    _log_stream_name,
-                    b"libuv_server_start: Cannot reset shared event loop\0".as_ptr()
-                        as *const ::core::ffi::c_char,
-                );
-                return -1 as ::core::ffi::c_int;
-            }
+            return -1 as ::core::ffi::c_int;
         }
         if uv_tcp_init((*server).r#loop, &raw mut (*server).listener) != 0 as ::core::ffi::c_int {
             _log_message_ctx(
@@ -1388,6 +1504,10 @@ pub unsafe extern "C" fn libuv_server_start(
                 b"libuv_server_start: Failed to reinitialize async handle\0".as_ptr()
                     as *const ::core::ffi::c_char,
             );
+            uv_close(&raw mut (*server).listener as *mut uv_handle_t, None);
+            if (*server).owns_loop {
+                drain_server_handles((*server).r#loop, server);
+            }
             return -1 as ::core::ffi::c_int;
         }
         (*server).stop_async.data = server as *mut ::core::ffi::c_void;
@@ -1436,6 +1556,15 @@ pub unsafe extern "C" fn libuv_server_start(
             b"libuv_server_start: Bind failed: %s\0".as_ptr() as *const ::core::ffi::c_char,
             uv_strerror(r),
         );
+        if uv_is_closing(&raw mut (*server).listener as *mut uv_handle_t) == 0 {
+            uv_close(&raw mut (*server).listener as *mut uv_handle_t, None);
+        }
+        if uv_is_closing(&raw mut (*server).stop_async as *mut uv_handle_t) == 0 {
+            uv_close(&raw mut (*server).stop_async as *mut uv_handle_t, None);
+        }
+        if (*server).owns_loop {
+            drain_server_handles((*server).r#loop, server);
+        }
         return -1 as ::core::ffi::c_int;
     }
     r = uv_listen(
@@ -1451,9 +1580,18 @@ pub unsafe extern "C" fn libuv_server_start(
             b"libuv_server_start: Listen failed: %s\0".as_ptr() as *const ::core::ffi::c_char,
             uv_strerror(r),
         );
+        if uv_is_closing(&raw mut (*server).listener as *mut uv_handle_t) == 0 {
+            uv_close(&raw mut (*server).listener as *mut uv_handle_t, None);
+        }
+        if uv_is_closing(&raw mut (*server).stop_async as *mut uv_handle_t) == 0 {
+            uv_close(&raw mut (*server).stop_async as *mut uv_handle_t, None);
+        }
+        if (*server).owns_loop {
+            drain_server_handles((*server).r#loop, server);
+        }
         return -1 as ::core::ffi::c_int;
     }
-    ::core::ptr::write_volatile(&raw mut (*server).running, r#true != 0);
+    (*server).running = r#true != 0;
     _log_message_ctx(
         log_level_t::LOG_LEVEL_INFO,
         LOG_COMPONENT.as_ptr(),
@@ -1463,12 +1601,15 @@ pub unsafe extern "C" fn libuv_server_start(
         (*server).config.port,
     );
     if (*server).owns_loop {
+        (*server).thread_running = r#true != 0;
         r = uv_thread_create(
             &raw mut (*server).thread,
             Some(server_thread_func as unsafe extern "C" fn(*mut ::core::ffi::c_void) -> ()),
             server as *mut ::core::ffi::c_void,
         );
         if r != 0 as ::core::ffi::c_int {
+            (*server).thread_running = r#false != 0;
+            (*server).running = r#false != 0;
             _log_message_ctx(
                 log_level_t::LOG_LEVEL_ERROR,
                 LOG_COMPONENT.as_ptr(),
@@ -1476,9 +1617,37 @@ pub unsafe extern "C" fn libuv_server_start(
                 b"libuv_server_start: Failed to create server thread\0".as_ptr()
                     as *const ::core::ffi::c_char,
             );
+            if uv_is_closing(&raw mut (*server).listener as *mut uv_handle_t) == 0 {
+                uv_close(&raw mut (*server).listener as *mut uv_handle_t, None);
+            }
+            if uv_is_closing(&raw mut (*server).stop_async as *mut uv_handle_t) == 0 {
+                uv_close(&raw mut (*server).stop_async as *mut uv_handle_t, None);
+            }
+            let mut scan_0: server_handle_scan_t = server_handle_scan_t {
+                server: server,
+                present: r#false != 0,
+            };
+            loop {
+                uv_run((*server).r#loop, uv_run_mode::UV_RUN_NOWAIT);
+                scan_0.present = r#false != 0;
+                uv_walk(
+                    (*server).r#loop,
+                    Some(
+                        scan_server_handles_cb
+                            as unsafe extern "C" fn(
+                                *mut uv_handle_t,
+                                *mut ::core::ffi::c_void,
+                            ) -> (),
+                    ),
+                    &raw mut scan_0 as *mut ::core::ffi::c_void,
+                );
+                if !scan_0.present {
+                    break;
+                }
+            }
             return -1 as ::core::ffi::c_int;
         }
-        (*server).thread_running = r#true != 0;
+        (*server).thread_joinable = r#true != 0;
     }
     return 0 as ::core::ffi::c_int;
 }
@@ -1494,10 +1663,10 @@ unsafe extern "C" fn server_thread_func(mut arg: *mut ::core::ffi::c_void) {
     let MAX_UNEXPECTED_RESTARTS: ::core::ffi::c_int = 5 as ::core::ffi::c_int;
     let RESTART_DELAY_SEC: ::core::ffi::c_int = 2 as ::core::ffi::c_int;
     let mut unexpected_restarts: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
-    while ::core::ptr::read_volatile::<bool>(&raw const (*server).running) {
+    while (*server).running {
         let mut run_result: ::core::ffi::c_int =
             uv_run((*server).r#loop, uv_run_mode::UV_RUN_DEFAULT);
-        if !::core::ptr::read_volatile::<bool>(&raw const (*server).running) {
+        if !(*server).running {
             _log_message_ctx(
                 log_level_t::LOG_LEVEL_INFO,
                 LOG_COMPONENT.as_ptr(),
@@ -1558,6 +1727,7 @@ unsafe extern "C" fn close_walk_cb(
     mut handle: *mut uv_handle_t,
     mut arg: *mut ::core::ffi::c_void,
 ) {
+    let mut server: *mut libuv_server_t = arg as *mut libuv_server_t;
     if uv_is_closing(handle) == 0 {
         if recording_archive_close_timer(handle) {
             return;
@@ -1569,14 +1739,20 @@ unsafe extern "C" fn close_walk_cb(
             b"close_walk_cb: Closing handle type %d\0".as_ptr() as *const ::core::ffi::c_char,
             (*handle).r#type.0,
         );
-        if (*handle).r#type.0 == uv_handle_type::UV_TCP.0 && !(*handle).data.is_null() {
-            uv_close(
-                handle,
-                Some(libuv_close_cb as unsafe extern "C" fn(*mut uv_handle_t) -> ()),
-            );
-        } else {
-            uv_close(handle, None);
+        if !server.is_null() {
+            let mut conn: *mut libuv_connection_t = (*server).connections;
+            while !conn.is_null() {
+                if handle == &raw mut (*conn).handle as *mut uv_handle_t {
+                    uv_close(
+                        handle,
+                        Some(libuv_close_cb as unsafe extern "C" fn(*mut uv_handle_t) -> ()),
+                    );
+                    return;
+                }
+                conn = (*conn).server_next as *mut libuv_connection_t;
+            }
         }
+        uv_close(handle, None);
     }
 }
 unsafe extern "C" fn count_handles_cb(
@@ -1591,11 +1767,7 @@ unsafe extern "C" fn count_handles_cb(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn libuv_server_stop(mut handle: http_server_handle_t) {
     let mut server: *mut libuv_server_t = handle as *mut libuv_server_t;
-    if server.is_null()
-        || ::core::ptr::read_volatile::<bool>(&raw const (*server).shutting_down)
-            as ::core::ffi::c_int
-            != 0
-    {
+    if server.is_null() || (*server).shutting_down as ::core::ffi::c_int != 0 {
         return;
     }
     _log_message_ctx(
@@ -1604,9 +1776,9 @@ pub unsafe extern "C" fn libuv_server_stop(mut handle: http_server_handle_t) {
         _log_stream_name,
         b"libuv_server_stop: Stopping server\0".as_ptr() as *const ::core::ffi::c_char,
     );
-    ::core::ptr::write_volatile(&raw mut (*server).running, r#false != 0);
-    ::core::ptr::write_volatile(&raw mut (*server).shutting_down, r#true != 0);
-    if (*server).thread_running {
+    (*server).running = r#false != 0;
+    (*server).shutting_down = r#true != 0;
+    if (*server).thread_joinable {
         _log_message_ctx(
             log_level_t::LOG_LEVEL_INFO,
             LOG_COMPONENT.as_ptr(),
@@ -1614,8 +1786,9 @@ pub unsafe extern "C" fn libuv_server_stop(mut handle: http_server_handle_t) {
             b"libuv_server_stop: Signaling event loop thread to stop\0".as_ptr()
                 as *const ::core::ffi::c_char,
         );
-        uv_async_send(&raw mut (*server).stop_async);
-        uv_stop((*server).r#loop);
+        if (*server).thread_running {
+            uv_async_send(&raw mut (*server).stop_async);
+        }
         _log_message_ctx(
             log_level_t::LOG_LEVEL_INFO,
             LOG_COMPONENT.as_ptr(),
@@ -1628,11 +1801,11 @@ pub unsafe extern "C" fn libuv_server_stop(mut handle: http_server_handle_t) {
         let mut elapsed_ms: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
         while elapsed_ms < max_wait_ms && (*server).thread_running as ::core::ffi::c_int != 0 {
             uv_async_send(&raw mut (*server).stop_async);
-            uv_stop((*server).r#loop);
             usleep((check_interval_ms * 1000 as ::core::ffi::c_int) as __useconds_t);
             elapsed_ms += check_interval_ms;
         }
         uv_thread_join(&raw mut (*server).thread);
+        (*server).thread_joinable = r#false != 0;
         (*server).thread_running = r#false != 0;
         _log_message_ctx(
             log_level_t::LOG_LEVEL_INFO,
@@ -1651,19 +1824,29 @@ pub unsafe extern "C" fn libuv_server_stop(mut handle: http_server_handle_t) {
     }
     go2rtc_proxy_thread_shutdown();
     go2rtc_websocket_shutdown((*server).r#loop);
-    _log_message_ctx(
-        log_level_t::LOG_LEVEL_INFO,
-        LOG_COMPONENT.as_ptr(),
-        _log_stream_name,
-        b"libuv_server_stop: Closing all active handles\0".as_ptr() as *const ::core::ffi::c_char,
-    );
-    uv_walk(
-        (*server).r#loop,
-        Some(
-            close_walk_cb as unsafe extern "C" fn(*mut uv_handle_t, *mut ::core::ffi::c_void) -> (),
-        ),
-        NULL,
-    );
+    if (*server).owns_loop {
+        _log_message_ctx(
+            log_level_t::LOG_LEVEL_INFO,
+            LOG_COMPONENT.as_ptr(),
+            _log_stream_name,
+            b"libuv_server_stop: Closing all active handles\0".as_ptr()
+                as *const ::core::ffi::c_char,
+        );
+        uv_walk(
+            (*server).r#loop,
+            Some(
+                close_walk_cb
+                    as unsafe extern "C" fn(*mut uv_handle_t, *mut ::core::ffi::c_void) -> (),
+            ),
+            server as *mut ::core::ffi::c_void,
+        );
+    } else {
+        let mut conn: *mut libuv_connection_t = (*server).connections;
+        while !conn.is_null() {
+            libuv_connection_close(conn);
+            conn = (*conn).server_next as *mut libuv_connection_t;
+        }
+    }
     _log_message_ctx(
         log_level_t::LOG_LEVEL_INFO,
         LOG_COMPONENT.as_ptr(),
@@ -1673,49 +1856,60 @@ pub unsafe extern "C" fn libuv_server_stop(mut handle: http_server_handle_t) {
     let max_wait_ms_0: ::core::ffi::c_int = 3000 as ::core::ffi::c_int;
     let check_interval_ms_0: ::core::ffi::c_int = 50 as ::core::ffi::c_int;
     let mut elapsed_ms_0: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
-    while elapsed_ms_0 < max_wait_ms_0 {
-        let mut active: ::core::ffi::c_int = uv_run((*server).r#loop, uv_run_mode::UV_RUN_NOWAIT);
-        if active == 0 as ::core::ffi::c_int {
-            _log_message_ctx(
-                log_level_t::LOG_LEVEL_INFO,
-                LOG_COMPONENT.as_ptr(),
-                _log_stream_name,
-                b"libuv_server_stop: All handles closed after %d ms\0".as_ptr()
-                    as *const ::core::ffi::c_char,
-                elapsed_ms_0,
-            );
-            break;
-        } else {
-            if elapsed_ms_0 > 0 as ::core::ffi::c_int
-                && elapsed_ms_0 % 1000 as ::core::ffi::c_int == 0 as ::core::ffi::c_int
-            {
-                let mut handle_count: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
-                uv_walk(
-                    (*server).r#loop,
-                    Some(
-                        count_handles_cb
-                            as unsafe extern "C" fn(
-                                *mut uv_handle_t,
-                                *mut ::core::ffi::c_void,
-                            ) -> (),
-                    ),
-                    &raw mut handle_count as *mut ::core::ffi::c_void,
-                );
+    if (*server).owns_loop {
+        while elapsed_ms_0 < max_wait_ms_0 {
+            let mut active: ::core::ffi::c_int =
+                uv_run((*server).r#loop, uv_run_mode::UV_RUN_NOWAIT);
+            if active == 0 as ::core::ffi::c_int {
                 _log_message_ctx(
                     log_level_t::LOG_LEVEL_INFO,
                     LOG_COMPONENT.as_ptr(),
                     _log_stream_name,
-                    b"libuv_server_stop: Still waiting for %d handles after %d ms\0".as_ptr()
+                    b"libuv_server_stop: All handles closed after %d ms\0".as_ptr()
                         as *const ::core::ffi::c_char,
-                    handle_count,
                     elapsed_ms_0,
                 );
+                break;
+            } else {
+                if elapsed_ms_0 > 0 as ::core::ffi::c_int
+                    && elapsed_ms_0 % 1000 as ::core::ffi::c_int == 0 as ::core::ffi::c_int
+                {
+                    let mut handle_count: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
+                    uv_walk(
+                        (*server).r#loop,
+                        Some(
+                            count_handles_cb
+                                as unsafe extern "C" fn(
+                                    *mut uv_handle_t,
+                                    *mut ::core::ffi::c_void,
+                                ) -> (),
+                        ),
+                        &raw mut handle_count as *mut ::core::ffi::c_void,
+                    );
+                    _log_message_ctx(
+                        log_level_t::LOG_LEVEL_INFO,
+                        LOG_COMPONENT.as_ptr(),
+                        _log_stream_name,
+                        b"libuv_server_stop: Still waiting for %d handles after %d ms\0".as_ptr()
+                            as *const ::core::ffi::c_char,
+                        handle_count,
+                        elapsed_ms_0,
+                    );
+                }
+                usleep((check_interval_ms_0 * 1000 as ::core::ffi::c_int) as __useconds_t);
+                elapsed_ms_0 += check_interval_ms_0;
             }
-            usleep((check_interval_ms_0 * 1000 as ::core::ffi::c_int) as __useconds_t);
-            elapsed_ms_0 += check_interval_ms_0;
         }
+    } else {
+        _log_message_ctx(
+            log_level_t::LOG_LEVEL_INFO,
+            LOG_COMPONENT.as_ptr(),
+            _log_stream_name,
+            b"libuv_server_stop: Shared loop shutdown initiated asynchronously\0".as_ptr()
+                as *const ::core::ffi::c_char,
+        );
     }
-    if elapsed_ms_0 >= max_wait_ms_0 {
+    if (*server).owns_loop as ::core::ffi::c_int != 0 && elapsed_ms_0 >= max_wait_ms_0 {
         let mut handle_count_0: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
         uv_walk(
             (*server).r#loop,
@@ -1761,11 +1955,53 @@ pub unsafe extern "C" fn libuv_server_destroy(mut handle: http_server_handle_t) 
     if server.is_null() {
         return;
     }
-    if !::core::ptr::read_volatile::<bool>(&raw const (*server).shutting_down) {
+    if (*server).destroy_pending {
+        return;
+    }
+    if !(*server).shutting_down {
         libuv_server_stop(handle);
     }
     thumbnail_thread_shutdown();
     go2rtc_proxy_thread_shutdown();
+    if !(*server).owns_loop {
+        let mut cleanup: *mut uv_timer_t =
+            safe_malloc(::core::mem::size_of::<uv_timer_t>()) as *mut uv_timer_t;
+        if cleanup.is_null() || uv_timer_init((*server).r#loop, cleanup) != 0 as ::core::ffi::c_int
+        {
+            _log_message_ctx(
+                log_level_t::LOG_LEVEL_ERROR,
+                LOG_COMPONENT.as_ptr(),
+                _log_stream_name,
+                b"libuv_server_destroy: Could not schedule shared-loop cleanup\0".as_ptr()
+                    as *const ::core::ffi::c_char,
+            );
+            safe_free(cleanup as *mut ::core::ffi::c_void);
+            return;
+        }
+        (*server).destroy_pending = r#true != 0;
+        (*cleanup).data = server as *mut ::core::ffi::c_void;
+        if uv_timer_start(
+            cleanup,
+            Some(shared_destroy_check_cb as unsafe extern "C" fn(*mut uv_timer_t) -> ()),
+            0 as uint64_t,
+            10 as uint64_t,
+        ) != 0 as ::core::ffi::c_int
+        {
+            (*server).destroy_pending = r#false != 0;
+            uv_close(
+                cleanup as *mut uv_handle_t,
+                Some(shared_destroy_timer_closed as unsafe extern "C" fn(*mut uv_handle_t) -> ()),
+            );
+            _log_message_ctx(
+                log_level_t::LOG_LEVEL_ERROR,
+                LOG_COMPONENT.as_ptr(),
+                _log_stream_name,
+                b"libuv_server_destroy: Could not start shared-loop cleanup\0".as_ptr()
+                    as *const ::core::ffi::c_char,
+            );
+        }
+        return;
+    }
     if (*server).owns_loop as ::core::ffi::c_int != 0 && !(*server).r#loop.is_null() {
         let mut closed: ::core::ffi::c_int = uv_loop_close((*server).r#loop);
         if closed != 0 as ::core::ffi::c_int {
@@ -1810,12 +2046,34 @@ pub unsafe extern "C" fn libuv_server_register_handler(
     if server.is_null() || path.is_null() || handler.is_none() {
         return -1 as ::core::ffi::c_int;
     }
+    if strlen(path) >= ::core::mem::size_of::<[::core::ffi::c_char; 256]>() {
+        _log_message_ctx(
+            log_level_t::LOG_LEVEL_ERROR,
+            LOG_COMPONENT.as_ptr(),
+            _log_stream_name,
+            b"libuv_server_register_handler: Path too long for handler registry: %s\0".as_ptr()
+                as *const ::core::ffi::c_char,
+            path,
+        );
+        return -1 as ::core::ffi::c_int;
+    }
+    if !method.is_null() && strlen(method) >= ::core::mem::size_of::<[::core::ffi::c_char; 16]>() {
+        _log_message_ctx(
+            log_level_t::LOG_LEVEL_ERROR,
+            LOG_COMPONENT.as_ptr(),
+            _log_stream_name,
+            b"libuv_server_register_handler: Method too long for handler registry: %s\0".as_ptr()
+                as *const ::core::ffi::c_char,
+            method,
+        );
+        return -1 as ::core::ffi::c_int;
+    }
     if (*server).handler_count >= (*server).handler_capacity {
         let mut new_capacity: ::core::ffi::c_int =
             (*server).handler_capacity * 2 as ::core::ffi::c_int;
         let mut new_handlers: *mut ::core::ffi::c_void = safe_realloc(
             (*server).handlers as *mut ::core::ffi::c_void,
-            (new_capacity as size_t).wrapping_mul(::core::mem::size_of::<C2Rust_Unnamed_11>()),
+            (new_capacity as size_t).wrapping_mul(::core::mem::size_of::<C2Rust_Unnamed_13>()),
         );
         if new_handlers.is_null() {
             _log_message_ctx(
@@ -1827,7 +2085,7 @@ pub unsafe extern "C" fn libuv_server_register_handler(
             );
             return -1 as ::core::ffi::c_int;
         }
-        (*server).handlers = new_handlers as *mut C2Rust_Unnamed_11;
+        (*server).handlers = new_handlers as *mut C2Rust_Unnamed_13;
         (*server).handler_capacity = new_capacity;
     }
     let mut idx: ::core::ffi::c_int = (*server).handler_count;
@@ -1899,94 +2157,45 @@ unsafe extern "C" fn on_connection(mut listener: *mut uv_stream_t, mut status: :
         return;
     }
     let mut addr: sockaddr_storage = sockaddr_storage {
-        ss_family: 0,
+        ss_family: 0 as sa_family_t,
         __ss_padding: [0; 118],
         __ss_align: 0,
     };
     let mut addr_len: ::core::ffi::c_int =
         ::core::mem::size_of::<sockaddr_storage>() as ::core::ffi::c_int;
-    uv_tcp_getpeername(
+    let mut ip: [::core::ffi::c_char; 64] = ::core::mem::transmute::<
+        [u8; 64],
+        [::core::ffi::c_char; 64],
+    >(
+        *b"unknown\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0",
+    );
+    let mut peer_rc: ::core::ffi::c_int = uv_tcp_getpeername(
         &raw mut (*conn).handle,
         &raw mut addr as *mut sockaddr,
         &raw mut addr_len,
     );
-    let mut ip: [::core::ffi::c_char; 64] = [
-        0 as ::core::ffi::c_char,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-    ];
-    if addr.ss_family as ::core::ffi::c_int == AF_INET {
-        uv_ip4_name(
-            &raw mut addr as *mut sockaddr_in,
-            &raw mut ip as *mut ::core::ffi::c_char,
-            ::core::mem::size_of::<[::core::ffi::c_char; 64]>(),
-        );
-    } else if addr.ss_family as ::core::ffi::c_int == AF_INET6 {
-        uv_ip6_name(
-            &raw mut addr as *mut sockaddr_in6,
-            &raw mut ip as *mut ::core::ffi::c_char,
-            ::core::mem::size_of::<[::core::ffi::c_char; 64]>(),
+    if peer_rc == 0 as ::core::ffi::c_int {
+        if addr.ss_family as ::core::ffi::c_int == AF_INET {
+            uv_ip4_name(
+                &raw mut addr as *mut sockaddr_in,
+                &raw mut ip as *mut ::core::ffi::c_char,
+                ::core::mem::size_of::<[::core::ffi::c_char; 64]>(),
+            );
+        } else if addr.ss_family as ::core::ffi::c_int == AF_INET6 {
+            uv_ip6_name(
+                &raw mut addr as *mut sockaddr_in6,
+                &raw mut ip as *mut ::core::ffi::c_char,
+                ::core::mem::size_of::<[::core::ffi::c_char; 64]>(),
+            );
+        }
+    } else {
+        _log_message_ctx(
+            log_level_t::LOG_LEVEL_DEBUG,
+            LOG_COMPONENT.as_ptr(),
+            _log_stream_name,
+            b"on_connection: Failed to get peer address: %s\0".as_ptr()
+                as *const ::core::ffi::c_char,
+            uv_strerror(peer_rc),
         );
     }
     safe_strcpy(
@@ -2060,3 +2269,4 @@ pub const _log_stream_name: *const ::core::ffi::c_char = NULL as *const ::core::
 pub const NULL: *mut ::core::ffi::c_void = ::core::ptr::null_mut::<::core::ffi::c_void>();
 pub const r#true: ::core::ffi::c_int = 1 as ::core::ffi::c_int;
 pub const r#false: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
+pub const __ATOMIC_SEQ_CST: ::core::ffi::c_int = 5 as ::core::ffi::c_int;

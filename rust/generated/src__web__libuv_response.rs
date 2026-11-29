@@ -481,6 +481,7 @@ pub union C2Rust_Unnamed_9 {
     pub reserved2: [*mut ::core::ffi::c_void; 1],
     pub write_extra: uv__req_write_extra_s,
 }
+pub type atomic_bool = bool;
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(transparent)]
 pub struct http_method_t(pub ::core::ffi::c_uint);
@@ -516,6 +517,7 @@ pub struct http_request_t {
     pub headers: [http_header_t; 50],
     pub num_headers: ::core::ffi::c_int,
     pub client_ip: [::core::ffi::c_char; 64],
+    pub is_tls: bool,
     pub request_id: [::core::ffi::c_char; 65],
     pub user_data: *mut ::core::ffi::c_void,
 }
@@ -561,31 +563,19 @@ pub struct libuv_server {
     pub listener: uv_tcp_t,
     pub stop_async: uv_async_t,
     pub config: http_server_config_t,
-    pub running: bool,
+    pub running: atomic_bool,
     pub owns_loop: bool,
-    pub shutting_down: bool,
+    pub shutting_down: atomic_bool,
     pub handlers: *mut C2Rust_Unnamed_10,
     pub handler_count: ::core::ffi::c_int,
     pub handler_capacity: ::core::ffi::c_int,
     pub tls_ctx: *mut ::core::ffi::c_void,
     pub thread: uv_thread_t,
-    pub thread_running: bool,
-}
-#[derive(Copy, Clone)]
-#[repr(C)]
-pub struct C2Rust_Unnamed_10 {
-    pub path: [::core::ffi::c_char; 256],
-    pub method: [::core::ffi::c_char; 16],
-    pub handler: request_handler_t,
-}
-pub type libuv_server_t = libuv_server;
-#[derive(Clone, Copy, PartialEq, Eq)]
-#[repr(transparent)]
-pub struct write_complete_action_t(pub ::core::ffi::c_uint);
-impl write_complete_action_t {
-    pub const WRITE_ACTION_NONE: Self = Self(0);
-    pub const WRITE_ACTION_KEEP_ALIVE: Self = Self(1);
-    pub const WRITE_ACTION_CLOSE: Self = Self(2);
+    pub thread_running: atomic_bool,
+    pub thread_joinable: atomic_bool,
+    pub init_close_pending: ::core::ffi::c_uint,
+    pub connections: *mut libuv_connection,
+    pub destroy_pending: bool,
 }
 #[derive(Copy, Clone)]
 #[repr(C)]
@@ -599,9 +589,11 @@ pub struct libuv_connection {
     pub settings: llhttp_settings_t,
     pub request: http_request_t,
     pub response: http_response_t,
-    pub body_offset: size_t,
-    pub body_present: bool,
+    pub body_capacity: size_t,
+    pub unread_bytes: size_t,
     pub server: *mut libuv_server_t,
+    pub server_next: *mut libuv_connection,
+    pub server_prev: *mut libuv_connection,
     pub tls_session: *mut ::core::ffi::c_void,
     pub headers_complete: bool,
     pub message_complete: bool,
@@ -610,6 +602,7 @@ pub struct libuv_connection {
     pub keep_alive: bool,
     pub requests_handled: ::core::ffi::c_int,
     pub async_response_pending: bool,
+    pub file_serve_refs: ::core::ffi::c_uint,
     pub handler_on_worker: bool,
     pub close_completed: bool,
     pub go2rtc_websocket: *mut ::core::ffi::c_void,
@@ -619,6 +612,22 @@ pub struct libuv_connection {
     pub deferred_content_type: [::core::ffi::c_char; 128],
     pub deferred_extra_headers: [::core::ffi::c_char; 512],
     pub deferred_action: write_complete_action_t,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct write_complete_action_t(pub ::core::ffi::c_uint);
+impl write_complete_action_t {
+    pub const WRITE_ACTION_NONE: Self = Self(0);
+    pub const WRITE_ACTION_KEEP_ALIVE: Self = Self(1);
+    pub const WRITE_ACTION_CLOSE: Self = Self(2);
+}
+pub type libuv_server_t = libuv_server;
+#[derive(Copy, Clone)]
+#[repr(C)]
+pub struct C2Rust_Unnamed_10 {
+    pub path: [::core::ffi::c_char; 256],
+    pub method: [::core::ffi::c_char; 16],
+    pub handler: request_handler_t,
 }
 pub type libuv_connection_t = libuv_connection;
 pub type libuv_write_ctx_t = libuv_write_ctx;
@@ -854,7 +863,13 @@ pub unsafe extern "C" fn libuv_send_response(
     }
     headers_size = headers_size.wrapping_add(64 as size_t);
     headers_size = headers_size.wrapping_add(4 as size_t);
-    let mut total_size: size_t = headers_size.wrapping_add((*response).body_length);
+    let mut send_body: bool = (*conn).request.method.0 != http_method_t::HTTP_METHOD_HEAD.0;
+    let mut total_size: size_t =
+        headers_size.wrapping_add(if send_body as ::core::ffi::c_int != 0 {
+            (*response).body_length
+        } else {
+            0 as size_t
+        });
     let mut buffer: *mut ::core::ffi::c_char = safe_malloc(total_size) as *mut ::core::ffi::c_char;
     if buffer.is_null() {
         _log_message_ctx(
@@ -973,7 +988,10 @@ pub unsafe extern "C" fn libuv_send_response(
         return -1 as ::core::ffi::c_int;
     }
     offset = offset.wrapping_add(written_3 as size_t);
-    if !(*response).body.is_null() && (*response).body_length > 0 as size_t {
+    if send_body as ::core::ffi::c_int != 0
+        && !(*response).body.is_null()
+        && (*response).body_length > 0 as size_t
+    {
         if (*response).body_length > total_size.wrapping_sub(offset) {
             _log_message_ctx(
                 log_level_t::LOG_LEVEL_ERROR,
@@ -1035,7 +1053,13 @@ pub unsafe extern "C" fn libuv_send_response_ex(
     }
     headers_size = headers_size.wrapping_add(64 as size_t);
     headers_size = headers_size.wrapping_add(4 as size_t);
-    let mut total_size: size_t = headers_size.wrapping_add((*response).body_length);
+    let mut send_body: bool = (*conn).request.method.0 != http_method_t::HTTP_METHOD_HEAD.0;
+    let mut total_size: size_t =
+        headers_size.wrapping_add(if send_body as ::core::ffi::c_int != 0 {
+            (*response).body_length
+        } else {
+            0 as size_t
+        });
     let mut buffer: *mut ::core::ffi::c_char = safe_malloc(total_size) as *mut ::core::ffi::c_char;
     if buffer.is_null() {
         _log_message_ctx(
@@ -1154,7 +1178,10 @@ pub unsafe extern "C" fn libuv_send_response_ex(
         return -1 as ::core::ffi::c_int;
     }
     offset = offset.wrapping_add(written_3 as size_t);
-    if !(*response).body.is_null() && (*response).body_length > 0 as size_t {
+    if send_body as ::core::ffi::c_int != 0
+        && !(*response).body.is_null()
+        && (*response).body_length > 0 as size_t
+    {
         if (*response).body_length > total_size.wrapping_sub(offset) {
             _log_message_ctx(
                 log_level_t::LOG_LEVEL_ERROR,

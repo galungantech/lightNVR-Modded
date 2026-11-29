@@ -246,6 +246,7 @@ pub type uint8_t = u8;
 pub type uint16_t = u16;
 pub type uint32_t = u32;
 pub type uint64_t = u64;
+pub type int_fast64_t = ::core::ffi::c_long;
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(transparent)]
 pub struct AVClassCategory(pub ::core::ffi::c_uint);
@@ -2459,6 +2460,7 @@ impl log_level_t {
     pub const LOG_LEVEL_DEBUG: Self = Self(3);
 }
 pub type atomic_int = ::core::ffi::c_int;
+pub type atomic_int_fast64_t = int_fast64_t;
 #[derive(Copy, Clone)]
 #[repr(C)]
 pub struct stream_frame_rate_measurement_t {
@@ -2484,12 +2486,12 @@ pub struct mp4_writer {
     pub time_base: AVRational,
     pub is_initialized: ::core::ffi::c_int,
     pub creation_time: time_t,
-    pub last_packet_time: time_t,
+    pub last_packet_time: atomic_int_fast64_t,
     pub audio: mp4_audio_state_t,
     pub mutex: pthread_mutex_t,
     pub current_recording_id: uint64_t,
     pub placement: storage_placement_t,
-    pub segment_duration: ::core::ffi::c_int,
+    pub segment_duration: atomic_int,
     pub last_rotation_time: time_t,
     pub waiting_for_keyframe: ::core::ffi::c_int,
     pub is_rotating: ::core::ffi::c_int,
@@ -2497,7 +2499,9 @@ pub struct mp4_writer {
     pub trigger_type: [::core::ffi::c_char; 16],
     pub schedule_restricted: ::core::ffi::c_int,
     pub start_time_corrected: bool,
+    pub thread_mutex: pthread_mutex_t,
     pub thread_ctx: *mut mp4_writer_thread_t,
+    pub thread_closing: bool,
     pub shutdown_component_id: ::core::ffi::c_int,
     pub pre_buffer_seconds: ::core::ffi::c_int,
     pub pending_audio_codecpar: *mut AVCodecParameters,
@@ -2507,7 +2511,7 @@ pub struct mp4_writer {
 #[repr(C)]
 pub struct mp4_writer_thread_t {
     pub thread: pthread_t,
-    pub running: ::core::ffi::c_int,
+    pub running: atomic_int,
     pub rtsp_url: [::core::ffi::c_char; 512],
     pub shutdown_requested: atomic_int,
     pub writer: *mut mp4_writer_t,

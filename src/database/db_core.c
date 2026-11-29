@@ -45,8 +45,20 @@
 // Database handle
 static sqlite3 *db = NULL;
 
-// Mutex for thread safety
-static pthread_mutex_t db_mutex = PTHREAD_MUTEX_INITIALIZER;
+// Stream replacement holds this mutex for its transaction and calls stream
+// helpers that also lock it. Keep the transaction exclusive across those calls.
+static pthread_mutex_t db_mutex;
+static pthread_once_t db_mutex_once = PTHREAD_ONCE_INIT;
+
+static void init_db_mutex(void) {
+    pthread_mutexattr_t attr;
+    if (pthread_mutexattr_init(&attr) != 0 ||
+        pthread_mutexattr_settype(&attr, PTHREAD_MUTEX_RECURSIVE) != 0 ||
+        pthread_mutex_init(&db_mutex, &attr) != 0) {
+        abort();
+    }
+    pthread_mutexattr_destroy(&attr);
+}
 
 // Database path for backup/recovery operations
 static char db_file_path[PATH_MAX] = {0};
@@ -395,13 +407,38 @@ static int cleanup_stale_backup_entry(int parent, const char *backup_dir,
 }
 
 static int cleanup_stale_backup_artifacts(const char *backup_dir) {
-    DIR *dir = opendir(backup_dir);
-    if (!dir) return errno == ENOENT ? 0 : -1;
+    int dfd = open(backup_dir, O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dfd < 0) return errno == ENOENT ? 0 : -1;
+
+    struct stat dir_st;
+    if (fstat(dfd, &dir_st) != 0 ||
+        !S_ISDIR(dir_st.st_mode) ||
+        dir_st.st_uid != geteuid() ||
+        (dir_st.st_mode & 077) != 0) {
+        close(dfd);
+        return -1;
+    }
+
+    DIR *dir = fdopendir(dfd);
+    if (!dir) {
+        close(dfd);
+        return -1;
+    }
+
     int result = 0;
     int parent = dirfd(dir);
     if (parent < 0) { closedir(dir); return -1; }
     struct dirent *entry;
-    while ((entry = readdir(dir)) != NULL) {
+    for (;;) {
+        errno = 0;
+        entry = readdir(dir);
+        if (entry == NULL) {
+            if (errno != 0) {
+                log_warn("Failed to enumerate backup directory %s (%s)", backup_dir, strerror(errno));
+                result = -1;
+            }
+            break;
+        }
         if (is_temporary_backup_artifact(entry->d_name) &&
             cleanup_stale_backup_entry(parent, backup_dir, entry->d_name) != 0) {
             log_warn("Incomplete stale backup cleanup: %s/%s", backup_dir, entry->d_name);
@@ -411,7 +448,7 @@ static int cleanup_stale_backup_artifacts(const char *backup_dir) {
             break;
         }
     }
-    closedir(dir);
+    if (closedir(dir) != 0) result = -1;
     return result;
 }
 
@@ -426,7 +463,7 @@ static int copy_file_contents(const char *source_path, const char *dest_path) {
         return -1;
     }
 
-    dst_fd = open(dest_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    dst_fd = open(dest_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
     if (dst_fd < 0) {
         log_error("Failed to open destination file for copy: %s (%s)", dest_path, strerror(errno));
         close(src_fd);
@@ -439,6 +476,9 @@ static int copy_file_contents(const char *source_path, const char *dest_path) {
             break;
         }
         if (bytes_read < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
             log_error("Failed to read source file during copy: %s (%s)", source_path, strerror(errno));
             close(src_fd);
             close(dst_fd);
@@ -448,7 +488,11 @@ static int copy_file_contents(const char *source_path, const char *dest_path) {
         ssize_t total_written = 0;
         while (total_written < bytes_read) {
             ssize_t bytes_written = write(dst_fd, buffer + total_written, (size_t)(bytes_read - total_written));
-            if (bytes_written < 0) {
+            if (bytes_written <= 0) {
+                if (bytes_written < 0 && errno == EINTR) {
+                    continue;
+                }
+                if (bytes_written == 0) errno = EIO;
                 log_error("Failed to write destination file during copy: %s (%s)", dest_path, strerror(errno));
                 close(src_fd);
                 close(dst_fd);
@@ -479,6 +523,11 @@ static int refresh_latest_backup(const char *timestamped_backup_path) {
             unlink(temp_latest_path);
             return -1;
         }
+        if (sync_path_if_exists(temp_latest_path) != 0) {
+            log_error("Failed to sync temporary latest backup before publish: %s", temp_latest_path);
+            unlink(temp_latest_path);
+            return -1;
+        }
     }
 
     if (rename(temp_latest_path, db_backup_path) != 0) {
@@ -497,12 +546,97 @@ static int refresh_latest_backup(const char *timestamped_backup_path) {
 
 typedef struct {
     char *name;
-    int fd;
     struct stat selected;
 } selected_backup_t;
 
+static int parse_backup_name_components(const char *name,
+                                        const char **ts_start,
+                                        size_t *ts_len,
+                                        unsigned long *suffix) {
+    static const char ext[] = ".sqlite3";
+    size_t ext_len = sizeof(ext) - 1;
+    size_t len;
+    const char *dot;
+    const char *suffix_start;
+    char *endptr = NULL;
+    unsigned long parsed_suffix = 0;
+
+    if (!name || !ts_start || !ts_len || !suffix) {
+        return -1;
+    }
+
+    len = strlen(name);
+    if (len < 16 + ext_len) {
+        return -1;
+    }
+
+    dot = name + (len - ext_len);
+    if (strcmp(dot, ext) != 0) {
+        return -1;
+    }
+
+    /* Only generated YYYYMMDDTHHMMSSZ[-N].sqlite3 names receive numeric
+     * suffix ordering. Other .sqlite3 names retain their lexical order. */
+    for (size_t i = 0; i < 16; i++) {
+        if (i == 8 || i == 15) {
+            if (name[i] != (i == 8 ? 'T' : 'Z')) return -1;
+        } else if (name[i] < '0' || name[i] > '9') {
+            return -1;
+        }
+    }
+    suffix_start = name + 16;
+    if (suffix_start != dot) {
+        if (*suffix_start != '-' || suffix_start + 1 == dot) return -1;
+        for (const char *p = suffix_start + 1; p < dot; p++) {
+            if (*p < '0' || *p > '9') return -1;
+        }
+        errno = 0;
+        parsed_suffix = strtoul(suffix_start + 1, &endptr, 10);
+        if (errno != 0 || endptr != dot) return -1;
+    }
+
+    *ts_start = name;
+    *ts_len = 16;
+    *suffix = parsed_suffix;
+    return 0;
+}
+
 static int compare_selected_backups(const void *lhs, const void *rhs) {
     const selected_backup_t *left = lhs, *right = rhs;
+    const char *left_ts = NULL, *right_ts = NULL;
+    size_t left_ts_len = 0, right_ts_len = 0;
+    unsigned long left_suffix = 0, right_suffix = 0;
+    size_t min_len;
+    int cmp;
+
+    bool left_generated = parse_backup_name_components(
+        left->name, &left_ts, &left_ts_len, &left_suffix) == 0;
+    bool right_generated = parse_backup_name_components(
+        right->name, &right_ts, &right_ts_len, &right_suffix) == 0;
+    if (left_generated != right_generated) {
+        /* Keep malformed or foreign names ahead of generated snapshots. */
+        return left_generated ? 1 : -1;
+    }
+    if (!left_generated) {
+        return strcmp(left->name, right->name);
+    }
+
+    min_len = left_ts_len < right_ts_len ? left_ts_len : right_ts_len;
+    cmp = strncmp(left_ts, right_ts, min_len);
+    if (cmp != 0) {
+        return cmp;
+    }
+    if (left_ts_len != right_ts_len) {
+        return left_ts_len < right_ts_len ? -1 : 1;
+    }
+
+    if (left_suffix < right_suffix) {
+        return -1;
+    }
+    if (left_suffix > right_suffix) {
+        return 1;
+    }
+
     return strcmp(left->name, right->name);
 }
 
@@ -523,10 +657,9 @@ static int prune_timestamped_backups(const char *backup_dir, int retention_count
     selected_backup_t *backups = NULL;
     size_t backup_count = 0, backup_capacity = 0;
     int result = 0;
-    /* All regular candidates remain pinned until selection/deletion finishes.
-     * This temporarily costs O(number of eligible backups) descriptors. Actual
-     * resource/allocation/enumeration failure aborts before ANY deletion; do
-     * not silently truncate the inventory or invent a retention-count limit. */
+    /* Collect the complete inventory before deleting anything. Keep inode
+     * metadata rather than an open descriptor per backup; reopen each selected
+     * name and verify it is still the inspected file before moving it. */
     for (;;) {
         errno = 0;
         struct dirent *entry = readdir(dir);
@@ -540,23 +673,24 @@ static int prune_timestamped_backups(const char *backup_dir, int retention_count
         struct stat selected;
         if (fstat(candidate, &selected) != 0) { close(candidate); result = -1; break; }
         if (!S_ISREG(selected.st_mode)) { close(candidate); continue; }
+        close(candidate);
 
         if (backup_count == backup_capacity) {
             if (backup_capacity > SIZE_MAX / 2) {
-                close(candidate); result = -1; break;
+                result = -1; break;
             }
             size_t capacity = backup_capacity ? backup_capacity * 2 : 8;
             if (capacity > SIZE_MAX / sizeof(*backups)) {
-                close(candidate); result = -1; break;
+                result = -1; break;
             }
             selected_backup_t *grown = realloc(backups, capacity * sizeof(*backups));
-            if (!grown) { close(candidate); result = -1; break; }
+            if (!grown) { result = -1; break; }
             backups = grown;
             backup_capacity = capacity;
         }
         char *name = strdup(entry->d_name);
-        if (!name) { close(candidate); result = -1; break; }
-        backups[backup_count++] = (selected_backup_t){name, candidate, selected};
+        if (!name) { result = -1; break; }
+        backups[backup_count++] = (selected_backup_t){name, selected};
     }
 
     if (result == 0 && backup_count > 1) {
@@ -573,17 +707,19 @@ static int prune_timestamped_backups(const char *backup_dir, int retention_count
     if (result == 0 && backup_count > (size_t)retention_count) {
         size_t remove_count = backup_count - (size_t)retention_count;
         for (size_t i = 0; i < remove_count; ++i) {
+            int candidate = openat(parent, backups[i].name,
+                                   O_PATH | O_NOFOLLOW | O_CLOEXEC);
+            if (candidate < 0) { result = -1; break; }
             if (remove_pinned_backup_entry(parent, backup_dir, backups[i].name,
-                                          backups[i].fd, &backups[i].selected, false) != 0) {
+                                          candidate, &backups[i].selected, false) != 0) {
+                close(candidate);
                 result = -1;
                 break;  /* Do not continue after uncertainty or restoration. */
             }
-            close(backups[i].fd);
-            backups[i].fd = -1;
+            close(candidate);
         }
     }
     for (size_t i = 0; i < backup_count; ++i) {
-        if (backups[i].fd >= 0) close(backups[i].fd);
         free(backups[i].name);
     }
     free(backups);
@@ -615,8 +751,10 @@ static int run_post_backup_script(const char *backup_path, const char *backup_di
             NULL
         };
         execv(g_config.db_post_backup_script, (char *const *)argv);
-        fprintf(stderr, "Failed to execute post-backup script %s: %s\n",
-                g_config.db_post_backup_script, strerror(errno));
+        {
+            static const char msg[] = "Failed to execute post-backup script\n";
+            (void)write(STDERR_FILENO, msg, sizeof(msg) - 1);
+        }
         _exit(127);
     }
 
@@ -689,6 +827,8 @@ static int perform_database_backup_cycle(const char *reason, bool run_post_backu
 // Function to checkpoint the database WAL file
 int checkpoint_database(void) {
     int rc = SQLITE_OK;
+    int log_frames = -1;
+    int ckpt_frames = -1;
 
     if (!db) {
         log_error("Database not initialized");
@@ -700,18 +840,25 @@ int checkpoint_database(void) {
         return 0;
     }
 
-    pthread_mutex_lock(&db_mutex);
+    pthread_mutex_lock(get_db_mutex());
 
     log_info("Checkpointing WAL file");
-    rc = sqlite3_exec(db, "PRAGMA wal_checkpoint(FULL);", NULL, NULL, NULL);
+    rc = sqlite3_wal_checkpoint_v2(db, NULL, SQLITE_CHECKPOINT_FULL, &log_frames, &ckpt_frames);
     if (rc != SQLITE_OK) {
         log_error("Failed to checkpoint WAL: %s", sqlite3_errmsg(db));
-        pthread_mutex_unlock(&db_mutex);
+        pthread_mutex_unlock(get_db_mutex());
+        return -1;
+    }
+
+    if (log_frames >= 0 && ckpt_frames >= 0 && ckpt_frames < log_frames) {
+        log_warn("WAL checkpoint incomplete: checkpointed %d of %d frame(s), active readers may have prevented completion",
+                 ckpt_frames, log_frames);
+        pthread_mutex_unlock(get_db_mutex());
         return -1;
     }
 
     log_info("WAL checkpoint successful");
-    pthread_mutex_unlock(&db_mutex);
+    pthread_mutex_unlock(get_db_mutex());
     return 0;
 }
 
@@ -844,10 +991,10 @@ bool db_scheduled_backup_wait_idle(int timeout_ms) {
  * between-batches or verification check.  A settings-driven database
  * restart (api_handlers_settings.c) cannot use that never-reset flag because
  * the process keeps running, so the in-flight backup is cancelled on its own
- * instead.  Either way the wait is bounded; on expiry the handle is closed
- * regardless, with the process-level shutdown watchdogs as the backstop.
+ * instead. The wait is bounded; if the worker remains active, leave the
+ * database open so its private backup connection cannot outlive SQLite.
  */
-static void quiesce_scheduled_backup_worker(void) {
+static bool quiesce_scheduled_backup_worker(void) {
     pthread_mutex_lock(&scheduled_backup_lock);
     scheduled_backup_draining = true;
     bool in_flight = scheduled_backup_in_flight;
@@ -861,9 +1008,9 @@ static void quiesce_scheduled_backup_worker(void) {
         // up on this worker: its budget is not granted twice.
         if (!db_scheduled_backup_wait_idle(DB_SCHEDULED_BACKUP_JOIN_TIMEOUT_MS)) {
             log_error("Scheduled database backup worker has not stopped within its %d s budget; "
-                      "closing the database anyway",
+                      "deferring database close/reinitialization until worker exits",
                       DB_SCHEDULED_BACKUP_JOIN_TIMEOUT_MS / 1000);
-            return;
+            return false;
         }
         log_info("In-flight scheduled database backup stopped");
     } else {
@@ -874,10 +1021,15 @@ static void quiesce_scheduled_backup_worker(void) {
     // Idle: a cancel raised above (or by an earlier restart) must not leak
     // into the next database's initial or scheduled backups.
     db_backup_clear_cancel();
+    return true;
 }
 
 int maybe_run_scheduled_database_backup(void) {
     if (!db || db_file_path[0] == '\0') {
+        return 0;
+    }
+
+    if (db_init_flags & DB_INIT_NO_BACKUP) {
         return 0;
     }
 
@@ -915,9 +1067,15 @@ int maybe_run_scheduled_database_backup(void) {
     time_t interval_seconds = (time_t)g_config.db_backup_interval_minutes * 60;
     time_t last_cycle = last_scheduled_backup_finished > last_backup_time
         ? last_scheduled_backup_finished : last_backup_time;
-    if (last_cycle != 0 && now - last_cycle < interval_seconds) {
-        pthread_mutex_unlock(&scheduled_backup_lock);
-        return 0;
+    if (last_cycle != 0) {
+        if (now < last_cycle) {
+            pthread_mutex_unlock(&scheduled_backup_lock);
+            return 0;
+        }
+        if (now - last_cycle < interval_seconds) {
+            pthread_mutex_unlock(&scheduled_backup_lock);
+            return 0;
+        }
     }
 
     // Nothing is in flight here, so a cancel that shutdown_database() could
@@ -1008,6 +1166,17 @@ int init_database_ex(const char *db_path, unsigned flags) {
 
     if (db != NULL) {
         log_error("Refusing to initialize a second database while one is open");
+        return -1;
+    }
+
+    if (!db_path || !db_path[0]) {
+        log_error("Database path is empty");
+        return -1;
+    }
+    size_t db_path_len = strlen(db_path);
+    if (db_path_len >= sizeof(db_file_path) ||
+        db_path_len > sizeof(db_backup_path) - sizeof(".bak")) {
+        log_error("Database path is too long for database and backup paths");
         return -1;
     }
 
@@ -1192,41 +1361,103 @@ int init_database_ex(const char *db_path, unsigned flags) {
             } else if (rc == SQLITE_OK) {
                 log_info("Starting database %s check", check_label);
                 time_t check_started = time(NULL);
-                if (sqlite3_step(stmt) == SQLITE_ROW) {
+                int step_rc = sqlite3_step(stmt);
+                bool check_failed = false;
+                const char *failure_reason = NULL;
+
+                if (step_rc == SQLITE_ROW) {
                     const char *result = (const char *)sqlite3_column_text(stmt, 0);
-                    if (result && strcmp(result, "ok") != 0) {
-                        log_error("Database %s check failed: %s", check_label, result);
-
-                        // Try to restore from backup
-                        if (stmt) {
-                            sqlite3_finalize(stmt);
-                            stmt = NULL;
-                        }
-
-                        if (test_db) {
-                            sqlite3_close_v2(test_db);
-                            test_db = NULL;
-                        }
-
-                        test_file = fopen(db_backup_path, "r");
-                        if (test_file) {
-                            log_info("Backup database file exists, attempting recovery");
-                            fclose(test_file);
-
-                            if (restore_database_from_backup(db_backup_path, db_path) != 0) {
-                                log_error("Failed to restore database from backup");
-                                // Continue anyway, we'll try to repair the database
-                            } else {
-                                log_info("Successfully restored database from backup");
-                                restored_from_backup = true;
-                            }
-                        } else {
-                            log_warn("No backup database file found, will attempt to repair");
-                        }
+                    if (!result || strcmp(result, "ok") != 0) {
+                        check_failed = true;
+                        failure_reason = result ? result : "empty check result";
                     } else {
                         log_info("Database %s check passed (%ld s)", check_label,
                                  (long)(time(NULL) - check_started));
                     }
+                } else if (step_rc == SQLITE_BUSY || step_rc == SQLITE_LOCKED) {
+                    failure_reason = sqlite3_errmsg(test_db);
+                    log_warn("Database %s check could not run due to lock contention (rc=%d): %s",
+                             check_label, step_rc,
+                             failure_reason ? failure_reason : "unknown error");
+                } else {
+                    int primary_rc = step_rc & 0xFF;
+                    failure_reason = sqlite3_errmsg(test_db);
+                    if (primary_rc == SQLITE_CORRUPT || primary_rc == SQLITE_NOTADB) {
+                        check_failed = true;
+                        log_error("Database %s check reported corruption (rc=%d): %s",
+                                  check_label, step_rc,
+                                  failure_reason ? failure_reason : "unknown error");
+                    } else {
+                        log_warn("Database %s check execution was inconclusive (rc=%d): %s",
+                                 check_label, step_rc,
+                                 failure_reason ? failure_reason : "unknown error");
+                    }
+                }
+
+                if (check_failed) {
+                    log_error("Database %s check failed: %s", check_label,
+                              failure_reason ? failure_reason : "unknown error");
+
+                    // Try to restore from backup
+                    if (stmt) {
+                        sqlite3_finalize(stmt);
+                        stmt = NULL;
+                    }
+
+                    if (test_db) {
+                        sqlite3_close_v2(test_db);
+                        test_db = NULL;
+                    }
+
+                    test_file = fopen(db_backup_path, "r");
+                    if (test_file) {
+                        log_info("Backup database file exists, attempting recovery");
+                        fclose(test_file);
+
+                        if (restore_database_from_backup(db_backup_path, db_path) != 0) {
+                            log_error("Failed to restore database from backup");
+                            // Continue anyway, we'll try to repair the database
+                        } else {
+                            log_info("Successfully restored database from backup");
+                            restored_from_backup = true;
+                        }
+                    } else {
+                        log_warn("No backup database file found, will attempt to repair");
+                    }
+                }
+            } else {
+                log_error("Failed to prepare database %s check (rc=%d): %s",
+                          check_label, rc, sqlite3_errmsg(test_db));
+
+                if (stmt) {
+                    sqlite3_finalize(stmt);
+                    stmt = NULL;
+                }
+
+                if (test_db) {
+                    sqlite3_close_v2(test_db);
+                    test_db = NULL;
+                }
+
+                int primary_rc = rc & 0xff;
+                if (primary_rc == SQLITE_CORRUPT || primary_rc == SQLITE_NOTADB) {
+                    test_file = fopen(db_backup_path, "r");
+                    if (test_file) {
+                        log_info("Backup database file exists, attempting recovery");
+                        fclose(test_file);
+
+                        if (restore_database_from_backup(db_backup_path, db_path) != 0) {
+                            log_error("Failed to restore database from backup");
+                            // Continue anyway, we'll try to repair the database
+                        } else {
+                            log_info("Successfully restored database from backup");
+                            restored_from_backup = true;
+                        }
+                    } else {
+                        log_warn("No backup database file found, will attempt to repair");
+                    }
+                } else {
+                    log_warn("Skipping automatic restore: prepare failure was not a corruption indicator (rc=%d)", rc);
                 }
             }
             if (stmt) {
@@ -1364,23 +1595,92 @@ int init_database_ex(const char *db_path, unsigned flags) {
         // Continue anyway
     }
 
-    // Enable auto_vacuum to keep the database file size manageable
-    log_info("Enabling auto_vacuum");
-    rc = sqlite3_exec(db, "PRAGMA auto_vacuum=INCREMENTAL;", NULL, NULL, &err_msg);
-    if (rc != SQLITE_OK) {
-        log_warn("Failed to enable auto_vacuum: %s", err_msg);
-        if (err_msg) {
-            sqlite3_free(err_msg);
-            err_msg = NULL;
+    // Enable auto_vacuum for new databases. Converting a populated legacy
+    // database from NONE requires VACUUM, which can take longer than the
+    // container startup deadline and needs substantial temporary disk space.
+    // Leave that conversion to an explicit maintenance operation.
+    log_info("Checking auto_vacuum mode");
+    int auto_vacuum_before = -1;
+    int auto_vacuum_after = -1;
+    sqlite3_stmt *av_stmt = NULL;
+
+    rc = sqlite3_prepare_v2(db, "PRAGMA auto_vacuum;", -1, &av_stmt, NULL);
+    if (rc == SQLITE_OK) {
+        if (sqlite3_step(av_stmt) == SQLITE_ROW) {
+            auto_vacuum_before = sqlite3_column_int(av_stmt, 0);
         }
-        // Continue anyway
+    } else {
+        log_warn("Failed to read current auto_vacuum mode: %s", sqlite3_errmsg(db));
+    }
+    if (av_stmt) {
+        sqlite3_finalize(av_stmt);
+        av_stmt = NULL;
     }
 
-    // Check if we can write to the database
+    if (auto_vacuum_before == 0 && !is_new_database) {
+        auto_vacuum_after = auto_vacuum_before;
+        log_info("Deferring incremental auto_vacuum conversion for existing database; "
+                 "VACUUM must be run during scheduled maintenance");
+    } else {
+        rc = sqlite3_exec(db, "PRAGMA auto_vacuum=INCREMENTAL;", NULL, NULL, &err_msg);
+        if (rc != SQLITE_OK) {
+            log_warn("Failed to request auto_vacuum=INCREMENTAL: %s", err_msg);
+            if (err_msg) {
+                sqlite3_free(err_msg);
+                err_msg = NULL;
+            }
+            // Continue anyway
+        }
+
+        rc = sqlite3_prepare_v2(db, "PRAGMA auto_vacuum;", -1, &av_stmt, NULL);
+        if (rc == SQLITE_OK) {
+            if (sqlite3_step(av_stmt) == SQLITE_ROW) {
+                auto_vacuum_after = sqlite3_column_int(av_stmt, 0);
+            }
+        } else {
+            log_warn("Failed to verify auto_vacuum mode after PRAGMA: %s", sqlite3_errmsg(db));
+        }
+        if (av_stmt) {
+            sqlite3_finalize(av_stmt);
+            av_stmt = NULL;
+        }
+
+        // WAL setup has already written the header, even for a new database.
+        // An empty database can be rebuilt immediately before migrations.
+        if (is_new_database && auto_vacuum_before == 0 && auto_vacuum_after != 2) {
+            rc = sqlite3_exec(db, "VACUUM;", NULL, NULL, &err_msg);
+            if (rc != SQLITE_OK) {
+                log_warn("VACUUM failed while initializing auto_vacuum: %s", err_msg);
+                if (err_msg) {
+                    sqlite3_free(err_msg);
+                    err_msg = NULL;
+                }
+            } else {
+                rc = sqlite3_prepare_v2(db, "PRAGMA auto_vacuum;", -1, &av_stmt, NULL);
+                if (rc == SQLITE_OK && sqlite3_step(av_stmt) == SQLITE_ROW) {
+                    auto_vacuum_after = sqlite3_column_int(av_stmt, 0);
+                }
+                if (av_stmt) {
+                    sqlite3_finalize(av_stmt);
+                    av_stmt = NULL;
+                }
+            }
+        }
+    }
+
+    if (auto_vacuum_after == 2) {
+        log_info("auto_vacuum is enabled in INCREMENTAL mode");
+    } else if (auto_vacuum_before == 0 && !is_new_database) {
+        log_info("auto_vacuum remains NONE until scheduled conversion");
+    } else {
+        log_warn("auto_vacuum is not INCREMENTAL after configuration attempt (mode=%d)", auto_vacuum_after);
+    }
+
+    // Check if we can write to the database without mutating persistent schema/data
     log_info("Testing database write capability");
-    rc = sqlite3_exec(db, "CREATE TABLE IF NOT EXISTS test_table (id INTEGER);", NULL, NULL, &err_msg);
+    rc = sqlite3_exec(db, "BEGIN IMMEDIATE;", NULL, NULL, &err_msg);
     if (rc != SQLITE_OK) {
-        log_error("Failed to create test table: %s", err_msg);
+        log_error("Failed to begin write probe transaction: %s", err_msg);
         if (err_msg) {
             sqlite3_free(err_msg);
             err_msg = NULL;
@@ -1390,15 +1690,27 @@ int init_database_ex(const char *db_path, unsigned flags) {
         return -1;
     }
 
-    // Drop test table
-    rc = sqlite3_exec(db, "DROP TABLE test_table;", NULL, NULL, &err_msg);
+    rc = sqlite3_exec(db, "CREATE TABLE __lightnvr_write_probe__ (id INTEGER);", NULL, NULL, &err_msg);
+    if (rc == SQLITE_OK) {
+        rc = sqlite3_exec(db, "INSERT INTO __lightnvr_write_probe__ (id) VALUES (1);", NULL, NULL, &err_msg);
+    }
+
+    int rollback_rc = sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+    if (rollback_rc != SQLITE_OK) {
+        log_error("Write probe rollback failed: %s", sqlite3_errmsg(db));
+        if (rc == SQLITE_OK) rc = rollback_rc;
+    }
+
     if (rc != SQLITE_OK) {
-        log_warn("Failed to drop test table: %s", err_msg);
+        log_error("Database write probe failed: %s",
+                  err_msg ? err_msg : sqlite3_errmsg(db));
         if (err_msg) {
             sqlite3_free(err_msg);
             err_msg = NULL;
         }
-        // Continue anyway
+        sqlite3_close_v2(db); // Use close_v2 for better cleanup
+        db = NULL;
+        return -1;
     } else {
         log_info("Database write test successful");
     }
@@ -1452,6 +1764,9 @@ int init_database_ex(const char *db_path, unsigned flags) {
     if (restored_from_backup && !(db_init_flags & DB_INIT_NO_MIGRATE) &&
         regenerate_observation_epoch_after_restore() != 0) {
         log_error("Failed to regenerate the observation cursor epoch after restore");
+        sqlite3_close_v2(db);
+        db = NULL;
+        return -1;
     }
 
     /* Normalize legacy comma-separated camera tags after the schema exists.
@@ -1484,8 +1799,8 @@ int init_database_ex(const char *db_path, unsigned flags) {
 
     log_info("Database initialized successfully");
 
-    // Create an initial backup if this is a new database
-    if (is_new_database) {
+    // Create an initial backup if this is a new database and backups are enabled
+    if (is_new_database && !(flags & DB_INIT_NO_BACKUP)) {
         log_info("Creating initial backup of new database");
         if (perform_database_backup_cycle("initial", true, true) == 0) {
             log_info("Initial backup created successfully");
@@ -1506,21 +1821,14 @@ int init_database_ex(const char *db_path, unsigned flags) {
     return 0;
 }
 
-// Reset SQLite internal state to prevent memory leaks
+// Ask SQLite to release unused heap memory back to the system.
 static void reset_sqlite_internal_state(void) {
-    log_info("Resetting SQLite internal state to prevent memory leaks");
+    log_info("Releasing unused SQLite memory");
 
-    // Reset SQLite's internal memory management
-    sqlite3_config(SQLITE_CONFIG_MEMSTATUS, 1);
-
-    // Release unused memory back to the system
+    // Valid while initialized; returns amount of memory actually released.
     sqlite3_release_memory(INT_MAX);
 
-    // Reset SQLite's internal thread-local storage
-    sqlite3_config(SQLITE_CONFIG_SINGLETHREAD);
-    sqlite3_config(SQLITE_CONFIG_MULTITHREAD);
-
-    log_info("SQLite internal state reset complete");
+    log_info("SQLite memory release request complete");
 }
 
 // Shutdown the database
@@ -1531,7 +1839,10 @@ void shutdown_database(void) {
     // nothing below -- the final-backup decision, the handle close, or
     // sqlite3_shutdown() -- may run while a scheduled copy is still in
     // flight, and an aborted cycle must not read as a fresh backup.
-    quiesce_scheduled_backup_worker();
+    if (!quiesce_scheduled_backup_worker()) {
+        log_error("Database shutdown deferred while scheduled backup is active");
+        return;
+    }
 
     // Create a final backup before shutting down.
     //
@@ -1598,7 +1909,7 @@ void shutdown_database(void) {
      * for any in-flight database operation instead of closing the connection
      * without its lock after an arbitrary timeout. */
     log_info("Waiting for in-flight database operations before shutdown");
-    pthread_mutex_lock(&db_mutex);
+    pthread_mutex_lock(get_db_mutex());
 
     if (db != NULL) {
         // Store the database handle locally but DO NOT set the global to NULL yet
@@ -1607,11 +1918,18 @@ void shutdown_database(void) {
         // If WAL mode is enabled, checkpoint the database to ensure all changes are written to the main database file
         if (wal_mode_enabled) {
             log_info("Checkpointing WAL before closing database");
-            int rc = sqlite3_exec(db_to_close, "PRAGMA wal_checkpoint(FULL);", NULL, NULL, NULL);
+            int log_frames = 0;
+            int ckpt_frames = 0;
+            int rc = sqlite3_wal_checkpoint_v2(
+                db_to_close, NULL, SQLITE_CHECKPOINT_FULL, &log_frames, &ckpt_frames);
             if (rc != SQLITE_OK) {
                 log_warn("Failed to checkpoint WAL: %s", sqlite3_errmsg(db_to_close));
+            } else if (ckpt_frames < log_frames) {
+                log_warn("WAL checkpoint incomplete before shutdown (checkpointed %d of %d frames)",
+                         ckpt_frames, log_frames);
             } else {
-                log_info("WAL checkpoint successful");
+                log_info("WAL checkpoint successful (%d of %d frames checkpointed)",
+                         ckpt_frames, log_frames);
             }
         }
 
@@ -1683,7 +2001,7 @@ void shutdown_database(void) {
         log_warn("Database handle is already NULL during shutdown");
     }
 
-    pthread_mutex_unlock(&db_mutex);
+    pthread_mutex_unlock(get_db_mutex());
 
     /* db_mutex has static process lifetime. Destroying and later reinitializing
      * it races callers that retained get_db_mutex(), and reinitializing a live
@@ -1703,6 +2021,7 @@ sqlite3 *get_db_handle(void) {
 
 // Get the database mutex (for internal use by other database modules)
 pthread_mutex_t *get_db_mutex(void) {
+    if (pthread_once(&db_mutex_once, init_db_mutex) != 0) abort();
     return &db_mutex;
 }
 

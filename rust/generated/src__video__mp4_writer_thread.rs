@@ -26,16 +26,16 @@ unsafe extern "C" {
         __thread_return: *mut *mut ::core::ffi::c_void,
         __abstime: *const timespec,
     ) -> ::core::ffi::c_int;
-    unsafe fn pthread_detach(__th: pthread_t) -> ::core::ffi::c_int;
     unsafe fn pthread_mutex_init(
         __mutex: *mut pthread_mutex_t,
         __mutexattr: *const pthread_mutexattr_t,
     ) -> ::core::ffi::c_int;
     unsafe fn pthread_mutex_destroy(__mutex: *mut pthread_mutex_t) -> ::core::ffi::c_int;
+    unsafe fn pthread_mutex_lock(__mutex: *mut pthread_mutex_t) -> ::core::ffi::c_int;
+    unsafe fn pthread_mutex_unlock(__mutex: *mut pthread_mutex_t) -> ::core::ffi::c_int;
     unsafe fn stat(__file: *const ::core::ffi::c_char, __buf: *mut stat) -> ::core::ffi::c_int;
     unsafe fn __errno_location() -> *mut ::core::ffi::c_int;
     unsafe fn av_free(ptr: *mut ::core::ffi::c_void);
-    unsafe fn av_packet_alloc() -> *mut AVPacket;
     unsafe fn av_packet_free(pkt: *mut *mut AVPacket);
     unsafe fn av_packet_unref(pkt: *mut AVPacket);
     unsafe fn avio_flush(s: *mut AVIOContext);
@@ -162,6 +162,7 @@ unsafe extern "C" {
     unsafe fn strerror(__errnum: ::core::ffi::c_int) -> *mut ::core::ffi::c_char;
     unsafe fn calloc(__nmemb: size_t, __size: size_t) -> *mut ::core::ffi::c_void;
     unsafe fn free(__ptr: *mut ::core::ffi::c_void);
+    unsafe fn abort() -> !;
 }
 pub type size_t = usize;
 pub type __dev_t = ::core::ffi::c_ulong;
@@ -247,6 +248,20 @@ pub struct stat {
 pub type uint8_t = u8;
 pub type uint32_t = u32;
 pub type uint64_t = u64;
+pub type int_fast64_t = ::core::ffi::c_long;
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(transparent)]
+pub struct memory_order(pub ::core::ffi::c_uint);
+impl memory_order {
+    pub const memory_order_relaxed: Self = Self(0);
+    pub const memory_order_consume: Self = Self(1);
+    pub const memory_order_acquire: Self = Self(2);
+    pub const memory_order_release: Self = Self(3);
+    pub const memory_order_acq_rel: Self = Self(4);
+    pub const memory_order_seq_cst: Self = Self(5);
+}
+pub type atomic_int = ::core::ffi::c_int;
+pub type atomic_int_fast64_t = int_fast64_t;
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(transparent)]
 pub struct AVMediaType(pub ::core::ffi::c_int);
@@ -1798,7 +1813,6 @@ pub struct config_t {
     pub health: system_health_policy_settings_t,
     pub detection_engine: detection_engine_config_t,
 }
-pub type atomic_int = ::core::ffi::c_int;
 #[derive(Clone, Copy, PartialEq, Eq)]
 #[repr(transparent)]
 pub struct component_state_t(pub ::core::ffi::c_uint);
@@ -1842,12 +1856,12 @@ pub struct mp4_writer {
     pub time_base: AVRational,
     pub is_initialized: ::core::ffi::c_int,
     pub creation_time: time_t,
-    pub last_packet_time: time_t,
+    pub last_packet_time: atomic_int_fast64_t,
     pub audio: mp4_audio_state_t,
     pub mutex: pthread_mutex_t,
     pub current_recording_id: uint64_t,
     pub placement: storage_placement_t,
-    pub segment_duration: ::core::ffi::c_int,
+    pub segment_duration: atomic_int,
     pub last_rotation_time: time_t,
     pub waiting_for_keyframe: ::core::ffi::c_int,
     pub is_rotating: ::core::ffi::c_int,
@@ -1855,7 +1869,9 @@ pub struct mp4_writer {
     pub trigger_type: [::core::ffi::c_char; 16],
     pub schedule_restricted: ::core::ffi::c_int,
     pub start_time_corrected: bool,
+    pub thread_mutex: pthread_mutex_t,
     pub thread_ctx: *mut mp4_writer_thread_t,
+    pub thread_closing: bool,
     pub shutdown_component_id: ::core::ffi::c_int,
     pub pre_buffer_seconds: ::core::ffi::c_int,
     pub pending_audio_codecpar: *mut AVCodecParameters,
@@ -1865,7 +1881,7 @@ pub struct mp4_writer {
 #[repr(C)]
 pub struct mp4_writer_thread_t {
     pub thread: pthread_t,
-    pub running: ::core::ffi::c_int,
+    pub running: atomic_int,
     pub rtsp_url: [::core::ffi::c_char; 512],
     pub shutdown_requested: atomic_int,
     pub writer: *mut mp4_writer_t,
@@ -2112,7 +2128,10 @@ unsafe extern "C" fn on_segment_activity_cb(mut user_ctx: *mut ::core::ffi::c_vo
     if thread_ctx.is_null() || (*thread_ctx).writer.is_null() {
         return;
     }
-    (*(*thread_ctx).writer).last_packet_time = time(::core::ptr::null_mut::<time_t>());
+    ::core::intrinsics::atomic_store::<_, { ::core::intrinsics::AtomicOrdering::Relaxed }>(
+        &raw mut (*(*thread_ctx).writer).last_packet_time,
+        time(::core::ptr::null_mut::<time_t>()),
+    );
 }
 unsafe extern "C" fn update_recording_video_params(
     mut thread_ctx: *mut mp4_writer_thread_t,
@@ -2168,7 +2187,9 @@ unsafe extern "C" fn update_recording_video_params(
                 if !desc.is_null() {
                     det_codec = (*desc).name;
                 }
-                if det_width > 0 as ::core::ffi::c_int && det_height > 0 as ::core::ffi::c_int {
+                let mut has_valid_dimensions: bool =
+                    det_width > 0 as ::core::ffi::c_int && det_height > 0 as ::core::ffi::c_int;
+                if has_valid_dimensions {
                     _log_message_ctx(
                         log_level_t::LOG_LEVEL_INFO,
                         LOG_COMPONENT,
@@ -2194,7 +2215,8 @@ unsafe extern "C" fn update_recording_video_params(
                     );
                     metrics_set_configured_fps(stream_name, det_fps as ::core::ffi::c_double);
                 }
-                (*thread_ctx).video_params_detected = !fps_is_provisional;
+                (*thread_ctx).video_params_detected =
+                    !fps_is_provisional && has_valid_dimensions as ::core::ffi::c_int != 0;
                 break;
             } else {
                 i = i.wrapping_add(1);
@@ -2205,20 +2227,14 @@ unsafe extern "C" fn update_recording_video_params(
 unsafe extern "C" fn mp4_writer_rtsp_thread(
     mut arg: *mut ::core::ffi::c_void,
 ) -> *mut ::core::ffi::c_void {
+    let mut segment_attempted: bool = false;
+    let mut last_segment_end: time_t = 0;
     let mut thread_ctx: *mut mp4_writer_thread_t = arg as *mut mp4_writer_thread_t;
     if thread_ctx.is_null() || (*thread_ctx).writer.is_null() {
         return NULL;
     }
     (*thread_ctx).running = 1 as ::core::ffi::c_int;
-    let mut rtsp_url: [::core::ffi::c_char; 512] = [0; 512];
-    safe_strcpy(
-        &raw mut rtsp_url as *mut ::core::ffi::c_char,
-        &raw mut (*thread_ctx).rtsp_url as *mut ::core::ffi::c_char,
-        ::core::mem::size_of::<[::core::ffi::c_char; 512]>(),
-        0 as size_t,
-    );
     let mut segment_duration: ::core::ffi::c_int = 0;
-    let mut pkt: *mut AVPacket = ::core::ptr::null_mut::<AVPacket>();
     let mut ret: ::core::ffi::c_int = 0;
     (*thread_ctx).input_ctx = ::core::ptr::null_mut::<AVFormatContext>();
     (*thread_ctx).segment_info.segment_index = 0 as ::core::ffi::c_int;
@@ -2279,369 +2295,707 @@ unsafe extern "C" fn mp4_writer_rtsp_thread(
         b"Starting RTSP reading thread for stream %s\0".as_ptr() as *const ::core::ffi::c_char,
         &raw mut stream_name as *mut ::core::ffi::c_char,
     );
-    if (*thread_ctx).running == 0 || (*thread_ctx).shutdown_requested != 0 {
-        _log_message_ctx(
-            log_level_t::LOG_LEVEL_INFO,
-            LOG_COMPONENT,
-            _log_stream_name,
-            b"RTSP reading thread for %s exiting early due to shutdown\0".as_ptr()
-                as *const ::core::ffi::c_char,
-            &raw mut stream_name as *mut ::core::ffi::c_char,
-        );
-        return NULL;
-    }
-    _log_message_ctx(
-        log_level_t::LOG_LEVEL_INFO,
-        LOG_COMPONENT,
-        _log_stream_name,
-        b"Initialized segment info: index=%d, has_audio=%d, last_frame_was_key=%d\0".as_ptr()
-            as *const ::core::ffi::c_char,
-        (*thread_ctx).segment_info.segment_index,
-        (*thread_ctx).segment_info.has_audio as ::core::ffi::c_int,
-        (*thread_ctx).segment_info.last_frame_was_key as ::core::ffi::c_int,
-    );
-    metrics_set_recording_active(
-        &raw mut stream_name as *mut ::core::ffi::c_char,
-        r#true != 0,
-    );
-    let mut segment_attempted: bool = r#false != 0;
-    '_thread_cleanup: while (*thread_ctx).running != 0 && (*thread_ctx).shutdown_requested == 0 {
-        if is_shutdown_initiated() {
+    '_thread_cleanup: {
+        if (*thread_ctx).running == 0 || (*thread_ctx).shutdown_requested != 0 {
             _log_message_ctx(
                 log_level_t::LOG_LEVEL_INFO,
                 LOG_COMPONENT,
                 _log_stream_name,
-                b"RTSP reading thread for %s stopping due to system shutdown\0".as_ptr()
+                b"RTSP reading thread for %s exiting early due to shutdown\0".as_ptr()
                     as *const ::core::ffi::c_char,
                 &raw mut stream_name as *mut ::core::ffi::c_char,
             );
-            (*thread_ctx).running = 0 as ::core::ffi::c_int;
-            break;
+            (*thread_ctx).running = r#false;
         } else {
-            if ::core::intrinsics::atomic_xchg::<_, { ::core::intrinsics::AtomicOrdering::SeqCst }>(
-                &raw mut (*thread_ctx).force_reconnect,
-                0 as ::core::ffi::c_int,
-            ) != 0
-            {
-                _log_message_ctx(
-                    log_level_t::LOG_LEVEL_INFO,
-                    LOG_COMPONENT,
-                    _log_stream_name,
-                    b"Force reconnect signaled for stream %s, closing current connection\0".as_ptr()
-                        as *const ::core::ffi::c_char,
-                    &raw mut stream_name as *mut ::core::ffi::c_char,
-                );
-                if !(*thread_ctx).input_ctx.is_null() {
-                    avformat_close_input(&raw mut (*thread_ctx).input_ctx);
-                    (*thread_ctx).input_ctx = ::core::ptr::null_mut::<AVFormatContext>();
-                }
-                cleanup_audio_transcoder(&raw mut stream_name as *mut ::core::ffi::c_char);
-                if !(*thread_ctx).segment_info.pending_video_keyframe.is_null() {
-                    av_packet_unref((*thread_ctx).segment_info.pending_video_keyframe);
-                    av_packet_free(&raw mut (*thread_ctx).segment_info.pending_video_keyframe);
-                    (*thread_ctx).segment_info.pending_video_keyframe =
-                        ::core::ptr::null_mut::<AVPacket>();
-                    _log_message_ctx(
-                        log_level_t::LOG_LEVEL_DEBUG,
-                        LOG_COMPONENT,
-                        _log_stream_name,
-                        b"Cleared pending keyframe due to forced reconnect for stream %s\0".as_ptr()
-                            as *const ::core::ffi::c_char,
-                        &raw mut stream_name as *mut ::core::ffi::c_char,
-                    );
-                }
-                (*thread_ctx).retry_count = 0 as ::core::ffi::c_int;
-                (*thread_ctx).video_params_detected = r#false != 0;
-                let mut wait_i: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
-                while wait_i < 6 as ::core::ffi::c_int {
-                    if is_shutdown_initiated() as ::core::ffi::c_int != 0
-                        || (*thread_ctx).shutdown_requested != 0
-                    {
-                        _log_message_ctx(
-                            log_level_t::LOG_LEVEL_INFO,
-                            LOG_COMPONENT,
-                            _log_stream_name,
-                            b"Shutdown detected during force reconnect wait for %s, exiting\0"
-                                .as_ptr() as *const ::core::ffi::c_char,
-                            &raw mut stream_name as *mut ::core::ffi::c_char,
-                        );
-                        (*thread_ctx).running = 0 as ::core::ffi::c_int;
-                        break '_thread_cleanup;
-                    } else {
-                        av_usleep(500000 as ::core::ffi::c_int as ::core::ffi::c_uint);
-                        wait_i += 1;
-                    }
-                }
-                _log_message_ctx(
-                    log_level_t::LOG_LEVEL_INFO,
-                    LOG_COMPONENT,
-                    _log_stream_name,
-                    b"Force reconnect: will attempt fresh connection for stream %s\0".as_ptr()
-                        as *const ::core::ffi::c_char,
-                    &raw mut stream_name as *mut ::core::ffi::c_char,
-                );
-            }
-            let mut current_time: time_t = time(::core::ptr::null_mut::<time_t>());
-            let mut db_stream_config: stream_config_t = stream_config_t {
-                camera_uuid: [0; 37],
-                location_uuid: [0; 37],
-                name: [0; 256],
-                url: [0; 512],
-                enabled: false,
-                width: 0,
-                height: 0,
-                fps: 0,
-                codec: [0; 16],
-                priority: 0,
-                record: false,
-                segment_duration: 0,
-                detection_based_recording: false,
-                detection_model: [0; 512],
-                detection_interval: 0,
-                detection_threshold: 0.,
-                pre_detection_buffer: 0,
-                post_detection_buffer: 0,
-                detection_api_url: [0; 512],
-                detection_object_filter: [0; 16],
-                detection_object_filter_list: [0; 256],
-                streaming_enabled: false,
-                protocol: stream_protocol_t::STREAM_PROTOCOL_TCP,
-                record_audio: false,
-                audio_voice_enhancement: false,
-                onvif_username: [0; 64],
-                onvif_password: [0; 64],
-                onvif_profile: [0; 64],
-                onvif_port: 0,
-                onvif_discovery_enabled: false,
-                is_onvif: false,
-                backchannel_enabled: false,
-                retention_days: 0,
-                detection_retention_days: 0,
-                max_storage_mb: 0,
-                tier_critical_multiplier: 0.,
-                tier_important_multiplier: 0.,
-                tier_ephemeral_multiplier: 0.,
-                storage_priority: 0,
-                ptz_enabled: false,
-                ptz_max_x: 0,
-                ptz_max_y: 0,
-                ptz_max_z: 0,
-                ptz_has_home: false,
-                record_on_schedule: false,
-                recording_schedule: [0; 168],
-                detection_record_on_schedule: false,
-                detection_recording_schedule: [0; 168],
-                tags: [0; 256],
-                admin_url: [0; 512],
-                privacy_mode: false,
-                motion_trigger_source: [0; 256],
-                go2rtc_source_override: [0; 8192],
-                sub_stream_url: [0; 512],
-                detection_url: [0; 512],
-                publish_url: [0; 512],
-                playback_transport: [0; 24],
-                eptz_config: [0; 1024],
-                observation_evidence_enabled: false,
-                observation_labels: [0; 512],
-                observation_max_age_days: 0,
-                observation_max_bytes: 0,
-            };
-            let mut db_config_result: ::core::ffi::c_int = get_stream_config_by_name(
-                &raw mut stream_name as *mut ::core::ffi::c_char,
-                &raw mut db_stream_config,
+            _log_message_ctx(
+                log_level_t::LOG_LEVEL_INFO,
+                LOG_COMPONENT,
+                _log_stream_name,
+                b"Initialized segment info: index=%d, has_audio=%d, last_frame_was_key=%d\0"
+                    .as_ptr() as *const ::core::ffi::c_char,
+                (*thread_ctx).segment_info.segment_index,
+                (*thread_ctx).segment_info.has_audio as ::core::ffi::c_int,
+                (*thread_ctx).segment_info.last_frame_was_key as ::core::ffi::c_int,
             );
-            segment_duration = (*(*thread_ctx).writer).segment_duration;
-            if db_config_result == 0 as ::core::ffi::c_int {
-                if db_stream_config.segment_duration > 0 as ::core::ffi::c_int {
-                    segment_duration = db_stream_config.segment_duration;
-                    if (*(*thread_ctx).writer).segment_duration != segment_duration {
-                        _log_message_ctx(
-                            log_level_t::LOG_LEVEL_INFO,
-                            LOG_COMPONENT,
-                            _log_stream_name,
-                            b"Updating segment duration for stream %s from %d to %d seconds (from database)\0"
-                                .as_ptr() as *const ::core::ffi::c_char,
-                            &raw mut stream_name as *mut ::core::ffi::c_char,
-                            (*(*thread_ctx).writer).segment_duration,
-                            segment_duration,
-                        );
-                        (*(*thread_ctx).writer).segment_duration = segment_duration;
-                    }
+            metrics_set_recording_active(
+                &raw mut stream_name as *mut ::core::ffi::c_char,
+                r#true != 0,
+            );
+            segment_attempted = r#false != 0;
+            last_segment_end = 0 as time_t;
+            loop {
+                if !((*thread_ctx).running != 0 && (*thread_ctx).shutdown_requested == 0) {
+                    break '_thread_cleanup;
                 }
-                set_audio_voice_enhancement(
-                    &raw mut stream_name as *mut ::core::ffi::c_char,
-                    db_stream_config.audio_voice_enhancement,
-                );
-                let mut has_audio: ::core::ffi::c_int =
-                    if db_stream_config.record_audio as ::core::ffi::c_int != 0
-                        && !g_config.audio_disabled
-                    {
-                        1 as ::core::ffi::c_int
-                    } else {
-                        0 as ::core::ffi::c_int
-                    };
-                if (*(*thread_ctx).writer).has_audio != has_audio {
+                if is_shutdown_initiated() {
                     _log_message_ctx(
                         log_level_t::LOG_LEVEL_INFO,
                         LOG_COMPONENT,
                         _log_stream_name,
-                        b"Updating audio recording setting for stream %s from %s to %s (from database)\0"
-                            .as_ptr() as *const ::core::ffi::c_char,
+                        b"RTSP reading thread for %s stopping due to system shutdown\0".as_ptr()
+                            as *const ::core::ffi::c_char,
                         &raw mut stream_name as *mut ::core::ffi::c_char,
-                        if (*(*thread_ctx).writer).has_audio != 0 {
-                            b"enabled\0".as_ptr() as *const ::core::ffi::c_char
-                        } else {
-                            b"disabled\0".as_ptr() as *const ::core::ffi::c_char
-                        },
-                        if has_audio != 0 {
-                            b"enabled\0".as_ptr() as *const ::core::ffi::c_char
-                        } else {
-                            b"disabled\0".as_ptr() as *const ::core::ffi::c_char
-                        },
                     );
-                    (*(*thread_ctx).writer).has_audio = has_audio;
-                    let mut video_suffix: *const ::core::ffi::c_char =
-                        b"?video\0".as_ptr() as *const ::core::ffi::c_char;
-                    let mut url_len: size_t =
-                        strlen(&raw mut (*thread_ctx).rtsp_url as *mut ::core::ffi::c_char);
-                    let mut suffix_len: size_t = strlen(video_suffix);
-                    let mut ends_with_video: bool = url_len > suffix_len
-                        && strcmp(
-                            (&raw mut (*thread_ctx).rtsp_url as *mut ::core::ffi::c_char)
-                                .offset(url_len as isize)
-                                .offset(-(suffix_len as isize)),
-                            video_suffix,
-                        ) == 0 as ::core::ffi::c_int;
-                    if has_audio != 0 && ends_with_video as ::core::ffi::c_int != 0 {
-                        (*thread_ctx).rtsp_url[url_len.wrapping_sub(suffix_len)] =
-                            '\0' as ::core::ffi::c_char;
+                    (*thread_ctx).running = 0 as ::core::ffi::c_int;
+                    break '_thread_cleanup;
+                } else {
+                    if ::core::intrinsics::atomic_xchg::<
+                        _,
+                        { ::core::intrinsics::AtomicOrdering::SeqCst },
+                    >(
+                        &raw mut (*thread_ctx).force_reconnect,
+                        0 as ::core::ffi::c_int,
+                    ) != 0
+                    {
                         _log_message_ctx(
                             log_level_t::LOG_LEVEL_INFO,
                             LOG_COMPONENT,
                             _log_stream_name,
-                            b"Removed ?video suffix from RTSP URL for stream %s (audio now enabled)\0"
+                            b"Force reconnect signaled for stream %s, closing current connection\0"
                                 .as_ptr() as *const ::core::ffi::c_char,
                             &raw mut stream_name as *mut ::core::ffi::c_char,
                         );
-                    } else if has_audio == 0
-                        && !ends_with_video
-                        && (!strstr(
-                            &raw mut (*thread_ctx).rtsp_url as *mut ::core::ffi::c_char,
-                            b"localhost\0".as_ptr() as *const ::core::ffi::c_char,
-                        )
-                        .is_null()
-                            || !strstr(
-                                &raw mut (*thread_ctx).rtsp_url as *mut ::core::ffi::c_char,
-                                b"127.0.0.1\0".as_ptr() as *const ::core::ffi::c_char,
-                            )
-                            .is_null())
-                    {
-                        if url_len.wrapping_add(suffix_len)
-                            < ::core::mem::size_of::<[::core::ffi::c_char; 512]>()
-                        {
-                            safe_strcat(
-                                &raw mut (*thread_ctx).rtsp_url as *mut ::core::ffi::c_char,
-                                video_suffix,
-                                ::core::mem::size_of::<[::core::ffi::c_char; 512]>(),
+                        if !(*thread_ctx).input_ctx.is_null() {
+                            avformat_close_input(&raw mut (*thread_ctx).input_ctx);
+                            (*thread_ctx).input_ctx = ::core::ptr::null_mut::<AVFormatContext>();
+                        }
+                        cleanup_audio_transcoder(&raw mut stream_name as *mut ::core::ffi::c_char);
+                        if !(*thread_ctx).segment_info.pending_video_keyframe.is_null() {
+                            av_packet_unref((*thread_ctx).segment_info.pending_video_keyframe);
+                            av_packet_free(
+                                &raw mut (*thread_ctx).segment_info.pending_video_keyframe,
                             );
+                            (*thread_ctx).segment_info.pending_video_keyframe =
+                                ::core::ptr::null_mut::<AVPacket>();
+                            _log_message_ctx(
+                                log_level_t::LOG_LEVEL_DEBUG,
+                                LOG_COMPONENT,
+                                _log_stream_name,
+                                b"Cleared pending keyframe due to forced reconnect for stream %s\0"
+                                    .as_ptr()
+                                    as *const ::core::ffi::c_char,
+                                &raw mut stream_name as *mut ::core::ffi::c_char,
+                            );
+                        }
+                        (*thread_ctx).retry_count = 0 as ::core::ffi::c_int;
+                        (*thread_ctx).video_params_detected = r#false != 0;
+                        memset(
+                            &raw mut (*thread_ctx).segment_info.fps_measurement
+                                as *mut ::core::ffi::c_void,
+                            0 as ::core::ffi::c_int,
+                            ::core::mem::size_of::<stream_frame_rate_measurement_t>(),
+                        );
+                        let mut wait_i: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
+                        while wait_i < 6 as ::core::ffi::c_int {
+                            if is_shutdown_initiated() as ::core::ffi::c_int != 0
+                                || (*thread_ctx).shutdown_requested != 0
+                            {
+                                _log_message_ctx(
+                                    log_level_t::LOG_LEVEL_INFO,
+                                    LOG_COMPONENT,
+                                    _log_stream_name,
+                                    b"Shutdown detected during force reconnect wait for %s, exiting\0"
+                                        .as_ptr() as *const ::core::ffi::c_char,
+                                    &raw mut stream_name as *mut ::core::ffi::c_char,
+                                );
+                                (*thread_ctx).running = 0 as ::core::ffi::c_int;
+                                break '_thread_cleanup;
+                            } else {
+                                av_usleep(500000 as ::core::ffi::c_int as ::core::ffi::c_uint);
+                                wait_i += 1;
+                            }
+                        }
+                        _log_message_ctx(
+                            log_level_t::LOG_LEVEL_INFO,
+                            LOG_COMPONENT,
+                            _log_stream_name,
+                            b"Force reconnect: will attempt fresh connection for stream %s\0"
+                                .as_ptr() as *const ::core::ffi::c_char,
+                            &raw mut stream_name as *mut ::core::ffi::c_char,
+                        );
+                    }
+                    let mut current_time: time_t = time(::core::ptr::null_mut::<time_t>());
+                    let mut db_stream_config: stream_config_t = stream_config_t {
+                        camera_uuid: [0; 37],
+                        location_uuid: [0; 37],
+                        name: [0; 256],
+                        url: [0; 512],
+                        enabled: false,
+                        width: 0,
+                        height: 0,
+                        fps: 0,
+                        codec: [0; 16],
+                        priority: 0,
+                        record: false,
+                        segment_duration: 0,
+                        detection_based_recording: false,
+                        detection_model: [0; 512],
+                        detection_interval: 0,
+                        detection_threshold: 0.,
+                        pre_detection_buffer: 0,
+                        post_detection_buffer: 0,
+                        detection_api_url: [0; 512],
+                        detection_object_filter: [0; 16],
+                        detection_object_filter_list: [0; 256],
+                        streaming_enabled: false,
+                        protocol: stream_protocol_t::STREAM_PROTOCOL_TCP,
+                        record_audio: false,
+                        audio_voice_enhancement: false,
+                        onvif_username: [0; 64],
+                        onvif_password: [0; 64],
+                        onvif_profile: [0; 64],
+                        onvif_port: 0,
+                        onvif_discovery_enabled: false,
+                        is_onvif: false,
+                        backchannel_enabled: false,
+                        retention_days: 0,
+                        detection_retention_days: 0,
+                        max_storage_mb: 0,
+                        tier_critical_multiplier: 0.,
+                        tier_important_multiplier: 0.,
+                        tier_ephemeral_multiplier: 0.,
+                        storage_priority: 0,
+                        ptz_enabled: false,
+                        ptz_max_x: 0,
+                        ptz_max_y: 0,
+                        ptz_max_z: 0,
+                        ptz_has_home: false,
+                        record_on_schedule: false,
+                        recording_schedule: [0; 168],
+                        detection_record_on_schedule: false,
+                        detection_recording_schedule: [0; 168],
+                        tags: [0; 256],
+                        admin_url: [0; 512],
+                        privacy_mode: false,
+                        motion_trigger_source: [0; 256],
+                        go2rtc_source_override: [0; 8192],
+                        sub_stream_url: [0; 512],
+                        detection_url: [0; 512],
+                        publish_url: [0; 512],
+                        playback_transport: [0; 24],
+                        eptz_config: [0; 1024],
+                        observation_evidence_enabled: false,
+                        observation_labels: [0; 512],
+                        observation_max_age_days: 0,
+                        observation_max_bytes: 0,
+                    };
+                    let mut db_config_result: ::core::ffi::c_int = get_stream_config_by_name(
+                        &raw mut stream_name as *mut ::core::ffi::c_char,
+                        &raw mut db_stream_config,
+                    );
+                    segment_duration =
+                        ::core::intrinsics::atomic_load::<
+                            _,
+                            { ::core::intrinsics::AtomicOrdering::SeqCst },
+                        >(&raw mut (*(*thread_ctx).writer).segment_duration);
+                    if db_config_result == 0 as ::core::ffi::c_int {
+                        if db_stream_config.segment_duration > 0 as ::core::ffi::c_int {
+                            segment_duration = db_stream_config.segment_duration;
+                            let mut current_segment_duration: ::core::ffi::c_int =
+                                ::core::intrinsics::atomic_load::<
+                                    _,
+                                    { ::core::intrinsics::AtomicOrdering::SeqCst },
+                                >(
+                                    &raw mut (*(*thread_ctx).writer).segment_duration
+                                );
+                            if current_segment_duration != segment_duration {
+                                _log_message_ctx(
+                                    log_level_t::LOG_LEVEL_INFO,
+                                    LOG_COMPONENT,
+                                    _log_stream_name,
+                                    b"Updating segment duration for stream %s from %d to %d seconds (from database)\0"
+                                        .as_ptr() as *const ::core::ffi::c_char,
+                                    &raw mut stream_name as *mut ::core::ffi::c_char,
+                                    current_segment_duration,
+                                    segment_duration,
+                                );
+                                ::core::intrinsics::atomic_store::<
+                                    _,
+                                    { ::core::intrinsics::AtomicOrdering::SeqCst },
+                                >(
+                                    &raw mut (*(*thread_ctx).writer).segment_duration,
+                                    segment_duration,
+                                );
+                            }
+                        }
+                        set_audio_voice_enhancement(
+                            &raw mut stream_name as *mut ::core::ffi::c_char,
+                            db_stream_config.audio_voice_enhancement,
+                        );
+                        let mut has_audio: ::core::ffi::c_int =
+                            if db_stream_config.record_audio as ::core::ffi::c_int != 0
+                                && !g_config.audio_disabled
+                            {
+                                1 as ::core::ffi::c_int
+                            } else {
+                                0 as ::core::ffi::c_int
+                            };
+                        if (*(*thread_ctx).writer).has_audio != has_audio {
                             _log_message_ctx(
                                 log_level_t::LOG_LEVEL_INFO,
                                 LOG_COMPONENT,
                                 _log_stream_name,
-                                b"Appended ?video suffix to RTSP URL for stream %s (audio now disabled)\0"
+                                b"Updating audio recording setting for stream %s from %s to %s (from database)\0"
                                     .as_ptr() as *const ::core::ffi::c_char,
                                 &raw mut stream_name as *mut ::core::ffi::c_char,
+                                if (*(*thread_ctx).writer).has_audio != 0 {
+                                    b"enabled\0".as_ptr() as *const ::core::ffi::c_char
+                                } else {
+                                    b"disabled\0".as_ptr() as *const ::core::ffi::c_char
+                                },
+                                if has_audio != 0 {
+                                    b"enabled\0".as_ptr() as *const ::core::ffi::c_char
+                                } else {
+                                    b"disabled\0".as_ptr() as *const ::core::ffi::c_char
+                                },
                             );
+                            (*(*thread_ctx).writer).has_audio = has_audio;
+                            let mut video_suffix: *const ::core::ffi::c_char =
+                                b"?video\0".as_ptr() as *const ::core::ffi::c_char;
+                            let mut url_len: size_t =
+                                strlen(&raw mut (*thread_ctx).rtsp_url as *mut ::core::ffi::c_char);
+                            let mut suffix_len: size_t = strlen(video_suffix);
+                            let mut ends_with_video: bool = url_len > suffix_len
+                                && strcmp(
+                                    (&raw mut (*thread_ctx).rtsp_url as *mut ::core::ffi::c_char)
+                                        .offset(url_len as isize)
+                                        .offset(-(suffix_len as isize)),
+                                    video_suffix,
+                                ) == 0 as ::core::ffi::c_int;
+                            if has_audio != 0 && ends_with_video as ::core::ffi::c_int != 0 {
+                                (*thread_ctx).rtsp_url[url_len.wrapping_sub(suffix_len)] =
+                                    '\0' as ::core::ffi::c_char;
+                                _log_message_ctx(
+                                    log_level_t::LOG_LEVEL_INFO,
+                                    LOG_COMPONENT,
+                                    _log_stream_name,
+                                    b"Removed ?video suffix from RTSP URL for stream %s (audio now enabled)\0"
+                                        .as_ptr() as *const ::core::ffi::c_char,
+                                    &raw mut stream_name as *mut ::core::ffi::c_char,
+                                );
+                            } else if has_audio == 0
+                                && !ends_with_video
+                                && (!strstr(
+                                    &raw mut (*thread_ctx).rtsp_url as *mut ::core::ffi::c_char,
+                                    b"localhost\0".as_ptr() as *const ::core::ffi::c_char,
+                                )
+                                .is_null()
+                                    || !strstr(
+                                        &raw mut (*thread_ctx).rtsp_url as *mut ::core::ffi::c_char,
+                                        b"127.0.0.1\0".as_ptr() as *const ::core::ffi::c_char,
+                                    )
+                                    .is_null())
+                            {
+                                if url_len.wrapping_add(suffix_len)
+                                    < ::core::mem::size_of::<[::core::ffi::c_char; 512]>()
+                                {
+                                    safe_strcat(
+                                        &raw mut (*thread_ctx).rtsp_url as *mut ::core::ffi::c_char,
+                                        video_suffix,
+                                        ::core::mem::size_of::<[::core::ffi::c_char; 512]>(),
+                                    );
+                                    _log_message_ctx(
+                                        log_level_t::LOG_LEVEL_INFO,
+                                        LOG_COMPONENT,
+                                        _log_stream_name,
+                                        b"Appended ?video suffix to RTSP URL for stream %s (audio now disabled)\0"
+                                            .as_ptr() as *const ::core::ffi::c_char,
+                                        &raw mut stream_name as *mut ::core::ffi::c_char,
+                                    );
+                                }
+                            }
+                            if !(*thread_ctx).input_ctx.is_null() {
+                                avformat_close_input(&raw mut (*thread_ctx).input_ctx);
+                                (*thread_ctx).input_ctx =
+                                    ::core::ptr::null_mut::<AVFormatContext>();
+                                _log_message_ctx(
+                                    log_level_t::LOG_LEVEL_INFO,
+                                    LOG_COMPONENT,
+                                    _log_stream_name,
+                                    b"Closed RTSP connection for stream %s to apply audio setting change on next segment\0"
+                                        .as_ptr() as *const ::core::ffi::c_char,
+                                    &raw mut stream_name as *mut ::core::ffi::c_char,
+                                );
+                            }
+                            if !(*thread_ctx).segment_info.pending_video_keyframe.is_null() {
+                                av_packet_unref((*thread_ctx).segment_info.pending_video_keyframe);
+                                av_packet_free(
+                                    &raw mut (*thread_ctx).segment_info.pending_video_keyframe,
+                                );
+                                (*thread_ctx).segment_info.pending_video_keyframe =
+                                    ::core::ptr::null_mut::<AVPacket>();
+                                _log_message_ctx(
+                                    log_level_t::LOG_LEVEL_DEBUG,
+                                    LOG_COMPONENT,
+                                    _log_stream_name,
+                                    b"Cleared pending keyframe for stream %s due to audio setting change\0"
+                                        .as_ptr() as *const ::core::ffi::c_char,
+                                    &raw mut stream_name as *mut ::core::ffi::c_char,
+                                );
+                            }
                         }
                     }
-                    if !(*thread_ctx).input_ctx.is_null() {
-                        avformat_close_input(&raw mut (*thread_ctx).input_ctx);
-                        (*thread_ctx).input_ctx = ::core::ptr::null_mut::<AVFormatContext>();
-                        _log_message_ctx(
-                            log_level_t::LOG_LEVEL_INFO,
-                            LOG_COMPONENT,
-                            _log_stream_name,
-                            b"Closed RTSP connection for stream %s to apply audio setting change on next segment\0"
-                                .as_ptr() as *const ::core::ffi::c_char,
-                            &raw mut stream_name as *mut ::core::ffi::c_char,
-                        );
-                    }
-                    if !(*thread_ctx).segment_info.pending_video_keyframe.is_null() {
-                        av_packet_unref((*thread_ctx).segment_info.pending_video_keyframe);
-                        av_packet_free(&raw mut (*thread_ctx).segment_info.pending_video_keyframe);
-                        (*thread_ctx).segment_info.pending_video_keyframe =
-                            ::core::ptr::null_mut::<AVPacket>();
-                        _log_message_ctx(
-                            log_level_t::LOG_LEVEL_DEBUG,
-                            LOG_COMPONENT,
-                            _log_stream_name,
-                            b"Cleared pending keyframe for stream %s due to audio setting change\0"
-                                .as_ptr() as *const ::core::ffi::c_char,
-                            &raw mut stream_name as *mut ::core::ffi::c_char,
-                        );
-                    }
-                }
-            }
-            if segment_duration > 0 as ::core::ffi::c_int
-                || segment_attempted as ::core::ffi::c_int != 0
-            {
-                let mut elapsed_time: time_t =
-                    current_time - (*(*thread_ctx).writer).last_rotation_time;
-                if segment_attempted as ::core::ffi::c_int != 0
-                    || elapsed_time >= segment_duration as time_t
-                {
-                    _log_message_ctx(
-                        log_level_t::LOG_LEVEL_INFO,
-                        LOG_COMPONENT,
-                        _log_stream_name,
-                        b"Time to create new segment for stream %s (elapsed time: %ld seconds, segment duration: %d seconds)\0"
-                            .as_ptr() as *const ::core::ffi::c_char,
-                        &raw mut stream_name as *mut ::core::ffi::c_char,
-                        elapsed_time,
-                        segment_duration,
-                    );
-                    let mut new_path: [::core::ffi::c_char; 512] = [0; 512];
-                    let mut new_placement: storage_placement_t = storage_placement_t {
-                        status: storage_placement_status_t::STORAGE_PLACEMENT_READY,
-                        target_is_default: false,
-                        target_uuid: [0; 37],
-                        target_root: [0; 512],
-                        object_key: [0; 512],
-                        policy_uuid: [0; 37],
-                        policy_version: 0,
-                        reason: [0; 64],
-                    };
-                    if prepare_placed_mp4_recording_path(
-                        get_streaming_config(),
-                        &raw mut stream_name as *mut ::core::ffi::c_char,
-                        current_time,
-                        &raw mut new_path as *mut ::core::ffi::c_char,
-                        ::core::mem::size_of::<[::core::ffi::c_char; 512]>(),
-                        &raw mut new_placement,
-                    ) != 0 as ::core::ffi::c_int
+                    if segment_duration > 0 as ::core::ffi::c_int
+                        || segment_attempted as ::core::ffi::c_int != 0
                     {
+                        let mut elapsed_time: time_t =
+                            current_time - (*(*thread_ctx).writer).last_rotation_time;
+                        if segment_attempted as ::core::ffi::c_int != 0
+                            || elapsed_time >= segment_duration as time_t
+                        {
+                            _log_message_ctx(
+                                log_level_t::LOG_LEVEL_INFO,
+                                LOG_COMPONENT,
+                                _log_stream_name,
+                                b"Time to create new segment for stream %s (elapsed time: %ld seconds, segment duration: %d seconds)\0"
+                                    .as_ptr() as *const ::core::ffi::c_char,
+                                &raw mut stream_name as *mut ::core::ffi::c_char,
+                                elapsed_time,
+                                segment_duration,
+                            );
+                            let mut new_path: [::core::ffi::c_char; 512] = [0; 512];
+                            let mut new_placement: storage_placement_t = storage_placement_t {
+                                status: storage_placement_status_t::STORAGE_PLACEMENT_READY,
+                                target_is_default: false,
+                                target_uuid: [0; 37],
+                                target_root: [0; 512],
+                                object_key: [0; 512],
+                                policy_uuid: [0; 37],
+                                policy_version: 0,
+                                reason: [0; 64],
+                            };
+                            if prepare_placed_mp4_recording_path(
+                                get_streaming_config(),
+                                &raw mut stream_name as *mut ::core::ffi::c_char,
+                                current_time,
+                                &raw mut new_path as *mut ::core::ffi::c_char,
+                                ::core::mem::size_of::<[::core::ffi::c_char; 512]>(),
+                                &raw mut new_placement,
+                            ) != 0 as ::core::ffi::c_int
+                            {
+                                _log_message_ctx(
+                                    log_level_t::LOG_LEVEL_WARN,
+                                    LOG_COMPONENT,
+                                    _log_stream_name,
+                                    b"Storage placement blocked rotated MP4 path for %s (reason: %s)\0"
+                                        .as_ptr() as *const ::core::ffi::c_char,
+                                    &raw mut stream_name as *mut ::core::ffi::c_char,
+                                    &raw mut new_placement.reason as *mut ::core::ffi::c_char,
+                                );
+                                if (*(*thread_ctx).writer).current_recording_id > 0 as uint64_t {
+                                    let mut st: stat = stat {
+                                        st_dev: 0,
+                                        st_ino: 0,
+                                        st_nlink: 0,
+                                        st_mode: 0,
+                                        st_uid: 0,
+                                        st_gid: 0,
+                                        __pad0: 0,
+                                        st_rdev: 0,
+                                        st_size: 0,
+                                        st_blksize: 0,
+                                        st_blocks: 0,
+                                        st_atim: timespec {
+                                            tv_sec: 0,
+                                            tv_nsec: 0,
+                                        },
+                                        st_mtim: timespec {
+                                            tv_sec: 0,
+                                            tv_nsec: 0,
+                                        },
+                                        st_ctim: timespec {
+                                            tv_sec: 0,
+                                            tv_nsec: 0,
+                                        },
+                                        __glibc_reserved: [0; 3],
+                                    };
+                                    let mut size_bytes: uint64_t = 0 as uint64_t;
+                                    if stat(
+                                        &raw mut (*(*thread_ctx).writer).output_path
+                                            as *mut ::core::ffi::c_char,
+                                        &raw mut st,
+                                    ) == 0 as ::core::ffi::c_int
+                                    {
+                                        size_bytes = st.st_size as uint64_t;
+                                    }
+                                    update_recording_metadata(
+                                        (*(*thread_ctx).writer).current_recording_id,
+                                        if last_segment_end != 0 {
+                                            last_segment_end
+                                        } else {
+                                            current_time
+                                        },
+                                        size_bytes,
+                                        r#true != 0,
+                                    );
+                                    update_stream_storage_cache_add_recording(
+                                        &raw mut stream_name as *mut ::core::ffi::c_char,
+                                        size_bytes,
+                                    );
+                                    (*(*thread_ctx).writer).current_recording_id = 0 as uint64_t;
+                                }
+                                (*(*thread_ctx).writer).last_packet_time =
+                                    time(::core::ptr::null_mut::<time_t>());
+                                av_usleep(1000000 as ::core::ffi::c_int as ::core::ffi::c_uint);
+                                continue;
+                            } else {
+                                let mut current_path: [::core::ffi::c_char; 512] = [0; 512];
+                                safe_strcpy(
+                                    &raw mut current_path as *mut ::core::ffi::c_char,
+                                    &raw mut (*(*thread_ctx).writer).output_path
+                                        as *mut ::core::ffi::c_char,
+                                    MAX_PATH_LENGTH as size_t,
+                                    0 as size_t,
+                                );
+                                if (*(*thread_ctx).writer).current_recording_id > 0 as uint64_t {
+                                    let mut st_0: stat = stat {
+                                        st_dev: 0,
+                                        st_ino: 0,
+                                        st_nlink: 0,
+                                        st_mode: 0,
+                                        st_uid: 0,
+                                        st_gid: 0,
+                                        __pad0: 0,
+                                        st_rdev: 0,
+                                        st_size: 0,
+                                        st_blksize: 0,
+                                        st_blocks: 0,
+                                        st_atim: timespec {
+                                            tv_sec: 0,
+                                            tv_nsec: 0,
+                                        },
+                                        st_mtim: timespec {
+                                            tv_sec: 0,
+                                            tv_nsec: 0,
+                                        },
+                                        st_ctim: timespec {
+                                            tv_sec: 0,
+                                            tv_nsec: 0,
+                                        },
+                                        __glibc_reserved: [0; 3],
+                                    };
+                                    if stat(
+                                        &raw mut current_path as *mut ::core::ffi::c_char,
+                                        &raw mut st_0,
+                                    ) == 0 as ::core::ffi::c_int
+                                    {
+                                        let mut size_bytes_0: uint64_t = st_0.st_size as uint64_t;
+                                        _log_message_ctx(
+                                            log_level_t::LOG_LEVEL_INFO,
+                                            LOG_COMPONENT,
+                                            _log_stream_name,
+                                            b"File size for %s: %llu bytes\0".as_ptr()
+                                                as *const ::core::ffi::c_char,
+                                            &raw mut current_path as *mut ::core::ffi::c_char,
+                                            size_bytes_0 as ::core::ffi::c_ulonglong,
+                                        );
+                                        let mut end_time: time_t = if last_segment_end != 0 {
+                                            last_segment_end
+                                        } else {
+                                            current_time
+                                        };
+                                        update_recording_metadata(
+                                            (*(*thread_ctx).writer).current_recording_id,
+                                            end_time,
+                                            size_bytes_0,
+                                            r#true != 0,
+                                        );
+                                        _log_message_ctx(
+                                            log_level_t::LOG_LEVEL_INFO,
+                                            LOG_COMPONENT,
+                                            _log_stream_name,
+                                            b"Marked previous recording (ID: %llu) as complete for stream %s (size: %llu bytes)\0"
+                                                .as_ptr() as *const ::core::ffi::c_char,
+                                            (*(*thread_ctx).writer).current_recording_id
+                                                as ::core::ffi::c_ulonglong,
+                                            &raw mut stream_name as *mut ::core::ffi::c_char,
+                                            size_bytes_0 as ::core::ffi::c_ulonglong,
+                                        );
+                                        update_stream_storage_cache_add_recording(
+                                            &raw mut stream_name as *mut ::core::ffi::c_char,
+                                            size_bytes_0,
+                                        );
+                                    } else {
+                                        _log_message_ctx(
+                                            log_level_t::LOG_LEVEL_WARN,
+                                            LOG_COMPONENT,
+                                            _log_stream_name,
+                                            b"Failed to get file size for %s: %s\0".as_ptr()
+                                                as *const ::core::ffi::c_char,
+                                            &raw mut current_path as *mut ::core::ffi::c_char,
+                                            strerror(*__errno_location()),
+                                        );
+                                        update_recording_metadata(
+                                            (*(*thread_ctx).writer).current_recording_id,
+                                            if last_segment_end != 0 {
+                                                last_segment_end
+                                            } else {
+                                                current_time
+                                            },
+                                            0 as uint64_t,
+                                            r#true != 0,
+                                        );
+                                        _log_message_ctx(
+                                            log_level_t::LOG_LEVEL_INFO,
+                                            LOG_COMPONENT,
+                                            _log_stream_name,
+                                            b"Marked previous recording (ID: %llu) as complete for stream %s (size unknown)\0"
+                                                .as_ptr() as *const ::core::ffi::c_char,
+                                            (*(*thread_ctx).writer).current_recording_id
+                                                as ::core::ffi::c_ulonglong,
+                                            &raw mut stream_name as *mut ::core::ffi::c_char,
+                                        );
+                                        update_stream_storage_cache_add_recording(
+                                            &raw mut stream_name as *mut ::core::ffi::c_char,
+                                            0 as uint64_t,
+                                        );
+                                    }
+                                }
+                                safe_strcpy(
+                                    &raw mut (*(*thread_ctx).writer).output_path
+                                        as *mut ::core::ffi::c_char,
+                                    &raw mut new_path as *mut ::core::ffi::c_char,
+                                    MAX_PATH_LENGTH as size_t,
+                                    0 as size_t,
+                                );
+                                update_writer_directory_from_path(
+                                    (*thread_ctx).writer,
+                                    &raw mut new_path as *mut ::core::ffi::c_char,
+                                );
+                                (*(*thread_ctx).writer).placement = new_placement;
+                                (*(*thread_ctx).writer).current_recording_id = 0 as uint64_t;
+                                (*(*thread_ctx).writer).creation_time = current_time;
+                                (*(*thread_ctx).writer).start_time_corrected = r#false != 0;
+                                (*(*thread_ctx).writer).last_rotation_time = current_time;
+                            }
+                        }
+                    }
+                    if storage_should_pause_recording() {
                         _log_message_ctx(
                             log_level_t::LOG_LEVEL_WARN,
                             LOG_COMPONENT,
                             _log_stream_name,
-                            b"Storage placement blocked rotated MP4 path for %s (reason: %s)\0"
+                            b"Stream %s: disk at EMERGENCY pressure, pausing recording and requesting cleanup\0"
                                 .as_ptr() as *const ::core::ffi::c_char,
                             &raw mut stream_name as *mut ::core::ffi::c_char,
-                            &raw mut new_placement.reason as *mut ::core::ffi::c_char,
                         );
-                        av_usleep(1000000 as ::core::ffi::c_int as ::core::ffi::c_uint);
-                        continue;
+                        trigger_storage_cleanup(r#true != 0);
+                        let mut w: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
+                        while w < 30 as ::core::ffi::c_int
+                            && (*thread_ctx).running != 0
+                            && (*thread_ctx).shutdown_requested == 0
+                        {
+                            if !storage_should_pause_recording() {
+                                break;
+                            }
+                            (*(*thread_ctx).writer).last_packet_time =
+                                time(::core::ptr::null_mut::<time_t>());
+                            av_usleep(1000000 as ::core::ffi::c_int as ::core::ffi::c_uint);
+                            w += 1;
+                        }
                     } else {
-                        let mut current_path: [::core::ffi::c_char; 512] = [0; 512];
-                        safe_strcpy(
-                            &raw mut current_path as *mut ::core::ffi::c_char,
+                        _log_message_ctx(
+                            log_level_t::LOG_LEVEL_INFO,
+                            LOG_COMPONENT,
+                            _log_stream_name,
+                            b"Recording segment for stream %s to %s\0".as_ptr()
+                                as *const ::core::ffi::c_char,
+                            &raw mut stream_name as *mut ::core::ffi::c_char,
                             &raw mut (*(*thread_ctx).writer).output_path
                                 as *mut ::core::ffi::c_char,
-                            MAX_PATH_LENGTH as size_t,
-                            0 as size_t,
                         );
-                        if (*(*thread_ctx).writer).current_recording_id > 0 as uint64_t {
-                            let mut st: stat = stat {
+                        if segment_duration > 0 as ::core::ffi::c_int {
+                            _log_message_ctx(
+                                log_level_t::LOG_LEVEL_INFO,
+                                LOG_COMPONENT,
+                                _log_stream_name,
+                                b"Using segment duration: %d seconds (from %s)\0".as_ptr()
+                                    as *const ::core::ffi::c_char,
+                                segment_duration,
+                                if db_config_result == 0 as ::core::ffi::c_int
+                                    && db_stream_config.segment_duration > 0 as ::core::ffi::c_int
+                                {
+                                    b"database\0".as_ptr() as *const ::core::ffi::c_char
+                                } else {
+                                    b"writer context\0".as_ptr() as *const ::core::ffi::c_char
+                                },
+                            );
+                        } else {
+                            segment_duration = 30 as ::core::ffi::c_int;
+                            _log_message_ctx(
+                                log_level_t::LOG_LEVEL_INFO,
+                                LOG_COMPONENT,
+                                _log_stream_name,
+                                b"No segment duration configured, using default: %d seconds\0"
+                                    .as_ptr()
+                                    as *const ::core::ffi::c_char,
+                                segment_duration,
+                            );
+                        }
+                        (*thread_ctx).segment_retry_count = 0 as ::core::ffi::c_int;
+                        (*thread_ctx).last_segment_retry_time = 0 as time_t;
+                        (*thread_ctx).segment_count += 1;
+                        if (*thread_ctx).segment_count % 10 as ::core::ffi::c_int
+                            == 0 as ::core::ffi::c_int
+                        {
+                            _log_message_ctx(
+                                log_level_t::LOG_LEVEL_INFO,
+                                LOG_COMPONENT,
+                                _log_stream_name,
+                                b"Stream %s has processed %d segments since startup\0".as_ptr()
+                                    as *const ::core::ffi::c_char,
+                                &raw mut stream_name as *mut ::core::ffi::c_char,
+                                (*thread_ctx).segment_count,
+                            );
+                        }
+                        _log_message_ctx(
+                            log_level_t::LOG_LEVEL_INFO,
+                            LOG_COMPONENT,
+                            _log_stream_name,
+                            b"Starting segment recording with info: index=%d, has_audio=%d, last_frame_was_key=%d\0"
+                                .as_ptr() as *const ::core::ffi::c_char,
+                            (*thread_ctx).segment_info.segment_index,
+                            (*thread_ctx).segment_info.has_audio as ::core::ffi::c_int,
+                            (*thread_ctx).segment_info.last_frame_was_key
+                                as ::core::ffi::c_int,
+                        );
+                        let mut segment_start: time_t = time(::core::ptr::null_mut::<time_t>());
+                        on_segment_activity_cb(thread_ctx as *mut ::core::ffi::c_void);
+                        ret = record_segment(
+                            &raw mut (*thread_ctx).rtsp_url as *mut ::core::ffi::c_char,
+                            &raw mut (*(*thread_ctx).writer).output_path
+                                as *mut ::core::ffi::c_char,
+                            segment_duration,
+                            (*(*thread_ctx).writer).has_audio,
+                            &raw mut (*thread_ctx).input_ctx,
+                            &raw mut (*thread_ctx).segment_info,
+                            Some(
+                                on_segment_started_cb
+                                    as unsafe extern "C" fn(*mut ::core::ffi::c_void) -> (),
+                            ),
+                            Some(
+                                on_segment_activity_cb
+                                    as unsafe extern "C" fn(*mut ::core::ffi::c_void) -> (),
+                            ),
+                            thread_ctx as *mut ::core::ffi::c_void,
+                            &raw mut (*thread_ctx).shutdown_requested,
+                        );
+                        let mut segment_end: time_t = time(::core::ptr::null_mut::<time_t>());
+                        last_segment_end = segment_end;
+                        segment_attempted = r#true != 0;
+                        _log_message_ctx(
+                            log_level_t::LOG_LEVEL_INFO,
+                            LOG_COMPONENT,
+                            _log_stream_name,
+                            b"Finished segment recording with info: index=%d, has_audio=%d, last_frame_was_key=%d\0"
+                                .as_ptr() as *const ::core::ffi::c_char,
+                            (*thread_ctx).segment_info.segment_index,
+                            (*thread_ctx).segment_info.has_audio as ::core::ffi::c_int,
+                            (*thread_ctx).segment_info.last_frame_was_key
+                                as ::core::ffi::c_int,
+                        );
+                        if ret >= 0 as ::core::ffi::c_int {
+                            let mut st_1: stat = stat {
                                 st_dev: 0,
                                 st_ino: 0,
                                 st_nlink: 0,
@@ -2667,452 +3021,202 @@ unsafe extern "C" fn mp4_writer_rtsp_thread(
                                 },
                                 __glibc_reserved: [0; 3],
                             };
+                            let mut seg_bytes: uint64_t = 0 as uint64_t;
                             if stat(
-                                &raw mut current_path as *mut ::core::ffi::c_char,
-                                &raw mut st,
+                                &raw mut (*(*thread_ctx).writer).output_path
+                                    as *mut ::core::ffi::c_char,
+                                &raw mut st_1,
                             ) == 0 as ::core::ffi::c_int
                             {
-                                let mut size_bytes: uint64_t = st.st_size as uint64_t;
-                                _log_message_ctx(
-                                    log_level_t::LOG_LEVEL_INFO,
-                                    LOG_COMPONENT,
-                                    _log_stream_name,
-                                    b"File size for %s: %llu bytes\0".as_ptr()
-                                        as *const ::core::ffi::c_char,
-                                    &raw mut current_path as *mut ::core::ffi::c_char,
-                                    size_bytes as ::core::ffi::c_ulonglong,
-                                );
-                                let mut end_time: time_t = current_time;
-                                update_recording_metadata(
-                                    (*(*thread_ctx).writer).current_recording_id,
-                                    end_time,
-                                    size_bytes,
-                                    r#true != 0,
-                                );
-                                _log_message_ctx(
-                                    log_level_t::LOG_LEVEL_INFO,
-                                    LOG_COMPONENT,
-                                    _log_stream_name,
-                                    b"Marked previous recording (ID: %llu) as complete for stream %s (size: %llu bytes)\0"
-                                        .as_ptr() as *const ::core::ffi::c_char,
-                                    (*(*thread_ctx).writer).current_recording_id
-                                        as ::core::ffi::c_ulonglong,
-                                    &raw mut stream_name as *mut ::core::ffi::c_char,
-                                    size_bytes as ::core::ffi::c_ulonglong,
-                                );
-                                update_stream_storage_cache_add_recording(
-                                    &raw mut stream_name as *mut ::core::ffi::c_char,
-                                    size_bytes,
-                                );
-                            } else {
-                                _log_message_ctx(
-                                    log_level_t::LOG_LEVEL_WARN,
-                                    LOG_COMPONENT,
-                                    _log_stream_name,
-                                    b"Failed to get file size for %s: %s\0".as_ptr()
-                                        as *const ::core::ffi::c_char,
-                                    &raw mut current_path as *mut ::core::ffi::c_char,
-                                    strerror(*__errno_location()),
-                                );
-                                update_recording_metadata(
-                                    (*(*thread_ctx).writer).current_recording_id,
-                                    current_time,
-                                    0 as uint64_t,
-                                    r#true != 0,
-                                );
-                                _log_message_ctx(
-                                    log_level_t::LOG_LEVEL_INFO,
-                                    LOG_COMPONENT,
-                                    _log_stream_name,
-                                    b"Marked previous recording (ID: %llu) as complete for stream %s (size unknown)\0"
-                                        .as_ptr() as *const ::core::ffi::c_char,
-                                    (*(*thread_ctx).writer).current_recording_id
-                                        as ::core::ffi::c_ulonglong,
-                                    &raw mut stream_name as *mut ::core::ffi::c_char,
-                                );
-                                update_stream_storage_cache_add_recording(
-                                    &raw mut stream_name as *mut ::core::ffi::c_char,
-                                    0 as uint64_t,
-                                );
+                                seg_bytes = st_1.st_size as uint64_t;
                             }
+                            metrics_record_segment_complete(
+                                &raw mut stream_name as *mut ::core::ffi::c_char,
+                                segment_start,
+                                segment_end,
+                                seg_bytes,
+                            );
                         }
-                        safe_strcpy(
-                            &raw mut (*(*thread_ctx).writer).output_path
-                                as *mut ::core::ffi::c_char,
-                            &raw mut new_path as *mut ::core::ffi::c_char,
-                            MAX_PATH_LENGTH as size_t,
-                            0 as size_t,
-                        );
-                        update_writer_directory_from_path(
-                            (*thread_ctx).writer,
-                            &raw mut new_path as *mut ::core::ffi::c_char,
-                        );
-                        (*(*thread_ctx).writer).placement = new_placement;
-                        (*(*thread_ctx).writer).current_recording_id = 0 as uint64_t;
-                        (*(*thread_ctx).writer).creation_time = current_time;
-                        (*(*thread_ctx).writer).start_time_corrected = r#false != 0;
-                        (*(*thread_ctx).writer).last_rotation_time = current_time;
-                    }
-                }
-            }
-            if storage_should_pause_recording() {
-                _log_message_ctx(
-                    log_level_t::LOG_LEVEL_WARN,
-                    LOG_COMPONENT,
-                    _log_stream_name,
-                    b"Stream %s: disk at EMERGENCY pressure, pausing recording and requesting cleanup\0"
-                        .as_ptr() as *const ::core::ffi::c_char,
-                    &raw mut stream_name as *mut ::core::ffi::c_char,
-                );
-                trigger_storage_cleanup(r#true != 0);
-                let mut w: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
-                while w < 30 as ::core::ffi::c_int
-                    && (*thread_ctx).running != 0
-                    && (*thread_ctx).shutdown_requested == 0
-                {
-                    if !storage_should_pause_recording() {
-                        break;
-                    }
-                    av_usleep(1000000 as ::core::ffi::c_int as ::core::ffi::c_uint);
-                    w += 1;
-                }
-            } else {
-                _log_message_ctx(
-                    log_level_t::LOG_LEVEL_INFO,
-                    LOG_COMPONENT,
-                    _log_stream_name,
-                    b"Recording segment for stream %s to %s\0".as_ptr()
-                        as *const ::core::ffi::c_char,
-                    &raw mut stream_name as *mut ::core::ffi::c_char,
-                    &raw mut (*(*thread_ctx).writer).output_path as *mut ::core::ffi::c_char,
-                );
-                if segment_duration > 0 as ::core::ffi::c_int {
-                    _log_message_ctx(
-                        log_level_t::LOG_LEVEL_INFO,
-                        LOG_COMPONENT,
-                        _log_stream_name,
-                        b"Using segment duration: %d seconds (from %s)\0".as_ptr()
-                            as *const ::core::ffi::c_char,
-                        segment_duration,
-                        if db_config_result == 0 as ::core::ffi::c_int
-                            && db_stream_config.segment_duration > 0 as ::core::ffi::c_int
-                        {
-                            b"database\0".as_ptr() as *const ::core::ffi::c_char
-                        } else {
-                            b"writer context\0".as_ptr() as *const ::core::ffi::c_char
-                        },
-                    );
-                } else {
-                    segment_duration = 30 as ::core::ffi::c_int;
-                    _log_message_ctx(
-                        log_level_t::LOG_LEVEL_INFO,
-                        LOG_COMPONENT,
-                        _log_stream_name,
-                        b"No segment duration configured, using default: %d seconds\0".as_ptr()
-                            as *const ::core::ffi::c_char,
-                        segment_duration,
-                    );
-                }
-                (*thread_ctx).segment_retry_count = 0 as ::core::ffi::c_int;
-                (*thread_ctx).last_segment_retry_time = 0 as time_t;
-                (*thread_ctx).segment_count += 1;
-                if (*thread_ctx).segment_count % 10 as ::core::ffi::c_int == 0 as ::core::ffi::c_int
-                {
-                    _log_message_ctx(
-                        log_level_t::LOG_LEVEL_INFO,
-                        LOG_COMPONENT,
-                        _log_stream_name,
-                        b"Stream %s has processed %d segments since startup\0".as_ptr()
-                            as *const ::core::ffi::c_char,
-                        &raw mut stream_name as *mut ::core::ffi::c_char,
-                        (*thread_ctx).segment_count,
-                    );
-                    _log_message_ctx(
-                        log_level_t::LOG_LEVEL_INFO,
-                        LOG_COMPONENT,
-                        _log_stream_name,
-                        b"Recycling AVPacket for stream %s after %d segments (RTSP connection kept alive)\0"
-                            .as_ptr() as *const ::core::ffi::c_char,
-                        &raw mut stream_name as *mut ::core::ffi::c_char,
-                        (*thread_ctx).segment_count,
-                    );
-                    if !pkt.is_null() {
-                        av_packet_unref(pkt);
-                        av_packet_free(&raw mut pkt);
-                        pkt = ::core::ptr::null_mut::<AVPacket>();
-                    }
-                    pkt = av_packet_alloc() as *mut AVPacket;
-                    if pkt.is_null() {
-                        _log_message_ctx(
-                            log_level_t::LOG_LEVEL_ERROR,
-                            LOG_COMPONENT,
-                            _log_stream_name,
-                            b"Failed to allocate packet during periodic recycle for stream %s\0"
-                                .as_ptr() as *const ::core::ffi::c_char,
-                            &raw mut stream_name as *mut ::core::ffi::c_char,
-                        );
-                    }
-                    _log_message_ctx(
-                        log_level_t::LOG_LEVEL_INFO,
-                        LOG_COMPONENT,
-                        _log_stream_name,
-                        b"Successfully recycled AVPacket for stream %s\0".as_ptr()
-                            as *const ::core::ffi::c_char,
-                        &raw mut stream_name as *mut ::core::ffi::c_char,
-                    );
-                }
-                _log_message_ctx(
-                    log_level_t::LOG_LEVEL_INFO,
-                    LOG_COMPONENT,
-                    _log_stream_name,
-                    b"Starting segment recording with info: index=%d, has_audio=%d, last_frame_was_key=%d\0"
-                        .as_ptr() as *const ::core::ffi::c_char,
-                    (*thread_ctx).segment_info.segment_index,
-                    (*thread_ctx).segment_info.has_audio as ::core::ffi::c_int,
-                    (*thread_ctx).segment_info.last_frame_was_key as ::core::ffi::c_int,
-                );
-                let mut segment_start: time_t = time(::core::ptr::null_mut::<time_t>());
-                on_segment_activity_cb(thread_ctx as *mut ::core::ffi::c_void);
-                ret = record_segment(
-                    &raw mut (*thread_ctx).rtsp_url as *mut ::core::ffi::c_char,
-                    &raw mut (*(*thread_ctx).writer).output_path as *mut ::core::ffi::c_char,
-                    segment_duration,
-                    (*(*thread_ctx).writer).has_audio,
-                    &raw mut (*thread_ctx).input_ctx,
-                    &raw mut (*thread_ctx).segment_info,
-                    Some(
-                        on_segment_started_cb
-                            as unsafe extern "C" fn(*mut ::core::ffi::c_void) -> (),
-                    ),
-                    Some(
-                        on_segment_activity_cb
-                            as unsafe extern "C" fn(*mut ::core::ffi::c_void) -> (),
-                    ),
-                    thread_ctx as *mut ::core::ffi::c_void,
-                    &raw mut (*thread_ctx).shutdown_requested,
-                );
-                let mut segment_end: time_t = time(::core::ptr::null_mut::<time_t>());
-                segment_attempted = r#true != 0;
-                _log_message_ctx(
-                    log_level_t::LOG_LEVEL_INFO,
-                    LOG_COMPONENT,
-                    _log_stream_name,
-                    b"Finished segment recording with info: index=%d, has_audio=%d, last_frame_was_key=%d\0"
-                        .as_ptr() as *const ::core::ffi::c_char,
-                    (*thread_ctx).segment_info.segment_index,
-                    (*thread_ctx).segment_info.has_audio as ::core::ffi::c_int,
-                    (*thread_ctx).segment_info.last_frame_was_key as ::core::ffi::c_int,
-                );
-                if ret >= 0 as ::core::ffi::c_int {
-                    let mut st_0: stat = stat {
-                        st_dev: 0,
-                        st_ino: 0,
-                        st_nlink: 0,
-                        st_mode: 0,
-                        st_uid: 0,
-                        st_gid: 0,
-                        __pad0: 0,
-                        st_rdev: 0,
-                        st_size: 0,
-                        st_blksize: 0,
-                        st_blocks: 0,
-                        st_atim: timespec {
-                            tv_sec: 0,
-                            tv_nsec: 0,
-                        },
-                        st_mtim: timespec {
-                            tv_sec: 0,
-                            tv_nsec: 0,
-                        },
-                        st_ctim: timespec {
-                            tv_sec: 0,
-                            tv_nsec: 0,
-                        },
-                        __glibc_reserved: [0; 3],
-                    };
-                    let mut seg_bytes: uint64_t = 0 as uint64_t;
-                    if stat(
-                        &raw mut (*(*thread_ctx).writer).output_path as *mut ::core::ffi::c_char,
-                        &raw mut st_0,
-                    ) == 0 as ::core::ffi::c_int
-                    {
-                        seg_bytes = st_0.st_size as uint64_t;
-                    }
-                    metrics_record_segment_complete(
-                        &raw mut stream_name as *mut ::core::ffi::c_char,
-                        segment_start,
-                        segment_end,
-                        seg_bytes,
-                    );
-                }
-                if ret < 0 as ::core::ffi::c_int {
-                    _log_message_ctx(
-                        log_level_t::LOG_LEVEL_ERROR,
-                        LOG_COMPONENT,
-                        _log_stream_name,
-                        b"Failed to record segment for stream %s (error: %d), implementing retry strategy...\0"
-                            .as_ptr() as *const ::core::ffi::c_char,
-                        &raw mut stream_name as *mut ::core::ffi::c_char,
-                        ret,
-                    );
-                    if ret == AVERROR_HTTP_NOT_FOUND
-                        && go2rtc_integration_is_using_go2rtc_for_recording(
-                            &raw mut stream_name as *mut ::core::ffi::c_char,
-                        ) as ::core::ffi::c_int
-                            != 0
-                    {
-                        go2rtc_integration_report_proxy_open_failure(
-                            &raw mut stream_name as *mut ::core::ffi::c_char,
-                        );
-                    }
-                    let mut backoff_seconds: ::core::ffi::c_int = 0;
-                    if (*thread_ctx).retry_count >= 10 as ::core::ffi::c_int {
-                        backoff_seconds = 60 as ::core::ffi::c_int;
-                    } else if (*thread_ctx).retry_count >= 5 as ::core::ffi::c_int {
-                        backoff_seconds = 30 as ::core::ffi::c_int;
-                    } else {
-                        backoff_seconds = (1 as ::core::ffi::c_int) << (*thread_ctx).retry_count;
-                    }
-                    (*thread_ctx).retry_count += 1;
-                    (*thread_ctx).last_retry_time = time(::core::ptr::null_mut::<time_t>());
-                    if !(*thread_ctx).writer.is_null() {
-                        (*(*thread_ctx).writer).last_packet_time =
-                            time(::core::ptr::null_mut::<time_t>());
-                    }
-                    _log_message_ctx(
-                        log_level_t::LOG_LEVEL_DEBUG,
-                        LOG_COMPONENT,
-                        _log_stream_name,
-                        b"Input context is NULL after segment failure for stream %s (expected \xE2\x80\x94 will reopen on next attempt)\0"
-                            .as_ptr() as *const ::core::ffi::c_char,
-                        &raw mut stream_name as *mut ::core::ffi::c_char,
-                    );
-                    if (*thread_ctx).retry_count > 5 as ::core::ffi::c_int {
-                        _log_message_ctx(
-                            log_level_t::LOG_LEVEL_WARN,
-                            LOG_COMPONENT,
-                            _log_stream_name,
-                            b"Multiple segment recording failures for %s (%d retries), forcing fresh connection and waiting %d s before next attempt\0"
-                                .as_ptr() as *const ::core::ffi::c_char,
-                            &raw mut stream_name as *mut ::core::ffi::c_char,
-                            (*thread_ctx).retry_count,
-                            backoff_seconds,
-                        );
-                        if !(*thread_ctx).input_ctx.is_null() {
-                            avformat_close_input(&raw mut (*thread_ctx).input_ctx);
-                            (*thread_ctx).input_ctx = ::core::ptr::null_mut::<AVFormatContext>();
+                        if ret < 0 as ::core::ffi::c_int {
                             _log_message_ctx(
-                                log_level_t::LOG_LEVEL_INFO,
+                                log_level_t::LOG_LEVEL_ERROR,
                                 LOG_COMPONENT,
                                 _log_stream_name,
-                                b"Closed stale input context for %s \xE2\x80\x94 will reopen on next attempt\0"
+                                b"Failed to record segment for stream %s (error: %d), implementing retry strategy...\0"
                                     .as_ptr() as *const ::core::ffi::c_char,
                                 &raw mut stream_name as *mut ::core::ffi::c_char,
+                                ret,
                             );
-                        }
-                        (*thread_ctx).video_params_detected = r#false != 0;
-                    }
-                    _log_message_ctx(
-                        log_level_t::LOG_LEVEL_INFO,
-                        LOG_COMPONENT,
-                        _log_stream_name,
-                        b"Waiting %d seconds before retrying segment recording for %s (retry #%d)\0"
-                            .as_ptr() as *const ::core::ffi::c_char,
-                        backoff_seconds,
-                        &raw mut stream_name as *mut ::core::ffi::c_char,
-                        (*thread_ctx).retry_count,
-                    );
-                    let mut wait_i_0: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
-                    while wait_i_0 < backoff_seconds * 2 as ::core::ffi::c_int {
-                        if is_shutdown_initiated() as ::core::ffi::c_int != 0
-                            || (*thread_ctx).shutdown_requested != 0
-                        {
-                            _log_message_ctx(
-                                log_level_t::LOG_LEVEL_INFO,
-                                LOG_COMPONENT,
-                                _log_stream_name,
-                                b"Shutdown detected during retry backoff for %s, exiting\0".as_ptr()
-                                    as *const ::core::ffi::c_char,
-                                &raw mut stream_name as *mut ::core::ffi::c_char,
+                            (*thread_ctx).video_params_detected = r#false != 0;
+                            memset(
+                                &raw mut (*thread_ctx).segment_info.fps_measurement
+                                    as *mut ::core::ffi::c_void,
+                                0 as ::core::ffi::c_int,
+                                ::core::mem::size_of::<stream_frame_rate_measurement_t>(),
                             );
-                            (*thread_ctx).running = 0 as ::core::ffi::c_int;
-                            break '_thread_cleanup;
-                        } else {
-                            on_segment_activity_cb(thread_ctx as *mut ::core::ffi::c_void);
-                            av_usleep(500000 as ::core::ffi::c_int as ::core::ffi::c_uint);
-                            wait_i_0 += 1;
-                        }
-                    }
-                } else {
-                    if (*thread_ctx).retry_count > 0 as ::core::ffi::c_int {
-                        _log_message_ctx(
-                            log_level_t::LOG_LEVEL_INFO,
-                            LOG_COMPONENT,
-                            _log_stream_name,
-                            b"Successfully recorded segment for %s after %d retries\0".as_ptr()
-                                as *const ::core::ffi::c_char,
-                            &raw mut stream_name as *mut ::core::ffi::c_char,
-                            (*thread_ctx).retry_count,
-                        );
-                        (*thread_ctx).retry_count = 0 as ::core::ffi::c_int;
-                    }
-                    update_recording_video_params(
-                        thread_ctx,
-                        &raw mut stream_name as *mut ::core::ffi::c_char,
-                    );
-                    (*(*thread_ctx).writer).last_packet_time =
-                        time(::core::ptr::null_mut::<time_t>());
-                    if (*(*thread_ctx).writer).current_recording_id > 0 as uint64_t {
-                        let mut st_1: stat = stat {
-                            st_dev: 0,
-                            st_ino: 0,
-                            st_nlink: 0,
-                            st_mode: 0,
-                            st_uid: 0,
-                            st_gid: 0,
-                            __pad0: 0,
-                            st_rdev: 0,
-                            st_size: 0,
-                            st_blksize: 0,
-                            st_blocks: 0,
-                            st_atim: timespec {
-                                tv_sec: 0,
-                                tv_nsec: 0,
-                            },
-                            st_mtim: timespec {
-                                tv_sec: 0,
-                                tv_nsec: 0,
-                            },
-                            st_ctim: timespec {
-                                tv_sec: 0,
-                                tv_nsec: 0,
-                            },
-                            __glibc_reserved: [0; 3],
-                        };
-                        if stat(
-                            &raw mut (*(*thread_ctx).writer).output_path
-                                as *mut ::core::ffi::c_char,
-                            &raw mut st_1,
-                        ) == 0 as ::core::ffi::c_int
-                        {
-                            let mut size_bytes_0: uint64_t = st_1.st_size as uint64_t;
-                            update_recording_metadata(
-                                (*(*thread_ctx).writer).current_recording_id,
-                                0 as time_t,
-                                size_bytes_0,
-                                r#false != 0,
-                            );
+                            if ret == AVERROR_HTTP_NOT_FOUND
+                                && go2rtc_integration_is_using_go2rtc_for_recording(
+                                    &raw mut stream_name as *mut ::core::ffi::c_char,
+                                ) as ::core::ffi::c_int
+                                    != 0
+                            {
+                                go2rtc_integration_report_proxy_open_failure(
+                                    &raw mut stream_name as *mut ::core::ffi::c_char,
+                                );
+                            }
+                            let mut backoff_seconds: ::core::ffi::c_int = 0;
+                            if (*thread_ctx).retry_count >= 10 as ::core::ffi::c_int {
+                                backoff_seconds = 60 as ::core::ffi::c_int;
+                            } else if (*thread_ctx).retry_count >= 5 as ::core::ffi::c_int {
+                                backoff_seconds = 30 as ::core::ffi::c_int;
+                            } else {
+                                backoff_seconds =
+                                    (1 as ::core::ffi::c_int) << (*thread_ctx).retry_count;
+                            }
+                            (*thread_ctx).retry_count += 1;
+                            (*thread_ctx).last_retry_time = time(::core::ptr::null_mut::<time_t>());
+                            if !(*thread_ctx).writer.is_null() {
+                                (*(*thread_ctx).writer).last_packet_time =
+                                    time(::core::ptr::null_mut::<time_t>());
+                            }
                             _log_message_ctx(
                                 log_level_t::LOG_LEVEL_DEBUG,
                                 LOG_COMPONENT,
                                 _log_stream_name,
-                                b"Updated recording metadata for ID: %llu, size: %llu bytes\0"
-                                    .as_ptr()
-                                    as *const ::core::ffi::c_char,
-                                (*(*thread_ctx).writer).current_recording_id
-                                    as ::core::ffi::c_ulonglong,
-                                size_bytes_0 as ::core::ffi::c_ulonglong,
+                                b"Input context is NULL after segment failure for stream %s (expected \xE2\x80\x94 will reopen on next attempt)\0"
+                                    .as_ptr() as *const ::core::ffi::c_char,
+                                &raw mut stream_name as *mut ::core::ffi::c_char,
                             );
+                            if (*thread_ctx).retry_count > 5 as ::core::ffi::c_int {
+                                _log_message_ctx(
+                                    log_level_t::LOG_LEVEL_WARN,
+                                    LOG_COMPONENT,
+                                    _log_stream_name,
+                                    b"Multiple segment recording failures for %s (%d retries), forcing fresh connection and waiting %d s before next attempt\0"
+                                        .as_ptr() as *const ::core::ffi::c_char,
+                                    &raw mut stream_name as *mut ::core::ffi::c_char,
+                                    (*thread_ctx).retry_count,
+                                    backoff_seconds,
+                                );
+                                if !(*thread_ctx).input_ctx.is_null() {
+                                    avformat_close_input(&raw mut (*thread_ctx).input_ctx);
+                                    (*thread_ctx).input_ctx =
+                                        ::core::ptr::null_mut::<AVFormatContext>();
+                                    _log_message_ctx(
+                                        log_level_t::LOG_LEVEL_INFO,
+                                        LOG_COMPONENT,
+                                        _log_stream_name,
+                                        b"Closed stale input context for %s \xE2\x80\x94 will reopen on next attempt\0"
+                                            .as_ptr() as *const ::core::ffi::c_char,
+                                        &raw mut stream_name as *mut ::core::ffi::c_char,
+                                    );
+                                }
+                                (*thread_ctx).video_params_detected = r#false != 0;
+                            }
+                            _log_message_ctx(
+                                log_level_t::LOG_LEVEL_INFO,
+                                LOG_COMPONENT,
+                                _log_stream_name,
+                                b"Waiting %d seconds before retrying segment recording for %s (retry #%d)\0"
+                                    .as_ptr() as *const ::core::ffi::c_char,
+                                backoff_seconds,
+                                &raw mut stream_name as *mut ::core::ffi::c_char,
+                                (*thread_ctx).retry_count,
+                            );
+                            let mut wait_i_0: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
+                            while wait_i_0 < backoff_seconds * 2 as ::core::ffi::c_int {
+                                if is_shutdown_initiated() as ::core::ffi::c_int != 0
+                                    || (*thread_ctx).shutdown_requested != 0
+                                {
+                                    _log_message_ctx(
+                                        log_level_t::LOG_LEVEL_INFO,
+                                        LOG_COMPONENT,
+                                        _log_stream_name,
+                                        b"Shutdown detected during retry backoff for %s, exiting\0"
+                                            .as_ptr()
+                                            as *const ::core::ffi::c_char,
+                                        &raw mut stream_name as *mut ::core::ffi::c_char,
+                                    );
+                                    (*thread_ctx).running = 0 as ::core::ffi::c_int;
+                                    break '_thread_cleanup;
+                                } else {
+                                    on_segment_activity_cb(thread_ctx as *mut ::core::ffi::c_void);
+                                    av_usleep(500000 as ::core::ffi::c_int as ::core::ffi::c_uint);
+                                    wait_i_0 += 1;
+                                }
+                            }
+                        } else {
+                            if (*thread_ctx).retry_count > 0 as ::core::ffi::c_int {
+                                _log_message_ctx(
+                                    log_level_t::LOG_LEVEL_INFO,
+                                    LOG_COMPONENT,
+                                    _log_stream_name,
+                                    b"Successfully recorded segment for %s after %d retries\0"
+                                        .as_ptr()
+                                        as *const ::core::ffi::c_char,
+                                    &raw mut stream_name as *mut ::core::ffi::c_char,
+                                    (*thread_ctx).retry_count,
+                                );
+                                (*thread_ctx).retry_count = 0 as ::core::ffi::c_int;
+                            }
+                            update_recording_video_params(
+                                thread_ctx,
+                                &raw mut stream_name as *mut ::core::ffi::c_char,
+                            );
+                            (*(*thread_ctx).writer).last_packet_time =
+                                time(::core::ptr::null_mut::<time_t>());
+                            if (*(*thread_ctx).writer).current_recording_id > 0 as uint64_t {
+                                let mut st_2: stat = stat {
+                                    st_dev: 0,
+                                    st_ino: 0,
+                                    st_nlink: 0,
+                                    st_mode: 0,
+                                    st_uid: 0,
+                                    st_gid: 0,
+                                    __pad0: 0,
+                                    st_rdev: 0,
+                                    st_size: 0,
+                                    st_blksize: 0,
+                                    st_blocks: 0,
+                                    st_atim: timespec {
+                                        tv_sec: 0,
+                                        tv_nsec: 0,
+                                    },
+                                    st_mtim: timespec {
+                                        tv_sec: 0,
+                                        tv_nsec: 0,
+                                    },
+                                    st_ctim: timespec {
+                                        tv_sec: 0,
+                                        tv_nsec: 0,
+                                    },
+                                    __glibc_reserved: [0; 3],
+                                };
+                                if stat(
+                                    &raw mut (*(*thread_ctx).writer).output_path
+                                        as *mut ::core::ffi::c_char,
+                                    &raw mut st_2,
+                                ) == 0 as ::core::ffi::c_int
+                                {
+                                    let mut size_bytes_1: uint64_t = st_2.st_size as uint64_t;
+                                    update_recording_metadata(
+                                        (*(*thread_ctx).writer).current_recording_id,
+                                        0 as time_t,
+                                        size_bytes_1,
+                                        r#false != 0,
+                                    );
+                                    _log_message_ctx(
+                                        log_level_t::LOG_LEVEL_DEBUG,
+                                        LOG_COMPONENT,
+                                        _log_stream_name,
+                                        b"Updated recording metadata for ID: %llu, size: %llu bytes\0"
+                                            .as_ptr() as *const ::core::ffi::c_char,
+                                        (*(*thread_ctx).writer).current_recording_id
+                                            as ::core::ffi::c_ulonglong,
+                                        size_bytes_1 as ::core::ffi::c_ulonglong,
+                                    );
+                                }
+                            }
                         }
                     }
                 }
@@ -3127,18 +3231,6 @@ unsafe extern "C" fn mp4_writer_rtsp_thread(
             as *const ::core::ffi::c_char,
         &raw mut stream_name as *mut ::core::ffi::c_char,
     );
-    if !pkt.is_null() {
-        let mut pkt_to_free: *mut AVPacket = pkt;
-        pkt = ::core::ptr::null_mut::<AVPacket>();
-        av_packet_unref(pkt_to_free);
-        av_packet_free(&raw mut pkt_to_free);
-        _log_message_ctx(
-            log_level_t::LOG_LEVEL_DEBUG,
-            LOG_COMPONENT,
-            _log_stream_name,
-            b"Freed packet resources\0".as_ptr() as *const ::core::ffi::c_char,
-        );
-    }
     if !(*thread_ctx).input_ctx.is_null() {
         let mut ctx_to_close: *mut AVFormatContext = (*thread_ctx).input_ctx;
         (*thread_ctx).input_ctx = ::core::ptr::null_mut::<AVFormatContext>();
@@ -3205,6 +3297,7 @@ unsafe extern "C" fn mp4_writer_rtsp_thread(
             &raw mut stream_name as *mut ::core::ffi::c_char,
         );
     }
+    (*thread_ctx).running = 0 as ::core::ffi::c_int;
     pthread_mutex_destroy(&raw mut (*thread_ctx).context_mutex);
     _log_message_ctx(
         log_level_t::LOG_LEVEL_INFO,
@@ -3235,9 +3328,15 @@ pub unsafe extern "C" fn mp4_writer_start_recording_thread(
     if writer.is_null() || rtsp_url.is_null() {
         return -1 as ::core::ffi::c_int;
     }
+    pthread_mutex_lock(&raw mut (*writer).thread_mutex);
+    if (*writer).thread_closing as ::core::ffi::c_int != 0 || !(*writer).thread_ctx.is_null() {
+        pthread_mutex_unlock(&raw mut (*writer).thread_mutex);
+        return -1 as ::core::ffi::c_int;
+    }
     (*writer).thread_ctx = calloc(1 as size_t, ::core::mem::size_of::<mp4_writer_thread_t>())
         as *mut mp4_writer_thread_t;
     if (*writer).thread_ctx.is_null() {
+        pthread_mutex_unlock(&raw mut (*writer).thread_mutex);
         return -1 as ::core::ffi::c_int;
     }
     (*(*writer).thread_ctx).writer = writer;
@@ -3268,6 +3367,7 @@ pub unsafe extern "C" fn mp4_writer_start_recording_thread(
     if ret != 0 as ::core::ffi::c_int {
         free((*writer).thread_ctx as *mut ::core::ffi::c_void);
         (*writer).thread_ctx = ::core::ptr::null_mut::<mp4_writer_thread_t>();
+        pthread_mutex_unlock(&raw mut (*writer).thread_mutex);
         return -1 as ::core::ffi::c_int;
     }
     let max_wait_ms: ::core::ffi::c_int = 5000 as ::core::ffi::c_int;
@@ -3299,6 +3399,7 @@ pub unsafe extern "C" fn mp4_writer_start_recording_thread(
         );
         free((*writer).thread_ctx as *mut ::core::ffi::c_void);
         (*writer).thread_ctx = ::core::ptr::null_mut::<mp4_writer_thread_t>();
+        pthread_mutex_unlock(&raw mut (*writer).thread_mutex);
         return -1 as ::core::ffi::c_int;
     }
     (*writer).shutdown_component_id = register_component(
@@ -3335,11 +3436,17 @@ pub unsafe extern "C" fn mp4_writer_start_recording_thread(
             as *const ::core::ffi::c_char,
         &raw mut (*writer).stream_name as *mut ::core::ffi::c_char,
     );
+    pthread_mutex_unlock(&raw mut (*writer).thread_mutex);
     return 0 as ::core::ffi::c_int;
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mp4_writer_stop_recording_thread(mut writer: *mut mp4_writer_t) {
-    if writer.is_null() || (*writer).thread_ctx.is_null() {
+    if writer.is_null() {
+        return;
+    }
+    pthread_mutex_lock(&raw mut (*writer).thread_mutex);
+    if (*writer).thread_ctx.is_null() {
+        pthread_mutex_unlock(&raw mut (*writer).thread_mutex);
         return;
     }
     let mut sname: [::core::ffi::c_char; 256] = [0; 256];
@@ -3360,14 +3467,7 @@ pub unsafe extern "C" fn mp4_writer_stop_recording_thread(mut writer: *mut mp4_w
             0 as size_t,
         );
     }
-    let mut tctx: *mut mp4_writer_thread_t =
-        ::core::intrinsics::atomic_xchg::<_, { ::core::intrinsics::AtomicOrdering::AcqRel }>(
-            &raw mut (*writer).thread_ctx,
-            ::core::ptr::null_mut::<mp4_writer_thread_t>(),
-        );
-    if tctx.is_null() {
-        return;
-    }
+    let mut tctx: *mut mp4_writer_thread_t = (*writer).thread_ctx;
     let mut thread_handle: pthread_t = (*tctx).thread;
     ::core::intrinsics::atomic_store::<_, { ::core::intrinsics::AtomicOrdering::SeqCst }>(
         &raw mut (*tctx).shutdown_requested,
@@ -3397,22 +3497,26 @@ pub unsafe extern "C" fn mp4_writer_stop_recording_thread(mut writer: *mut mp4_w
             log_level_t::LOG_LEVEL_WARN,
             LOG_COMPONENT,
             _log_stream_name,
-            b"Recording thread for %s did not exit within 10 seconds, detaching thread to avoid heap corruption (thread will clean up on its own)\0"
+            b"Recording thread for %s did not exit within 10 seconds; waiting for cleanup to finish\0"
                 .as_ptr() as *const ::core::ffi::c_char,
             &raw mut sname as *mut ::core::ffi::c_char,
         );
-        pthread_detach(thread_handle);
-    } else if join_ret != 0 as ::core::ffi::c_int {
+        join_ret = pthread_join(
+            thread_handle,
+            ::core::ptr::null_mut::<*mut ::core::ffi::c_void>(),
+        );
+    }
+    if join_ret != 0 as ::core::ffi::c_int {
         _log_message_ctx(
-            log_level_t::LOG_LEVEL_WARN,
+            log_level_t::LOG_LEVEL_ERROR,
             LOG_COMPONENT,
             _log_stream_name,
-            b"pthread_timedjoin_np for %s returned error %d\0".as_ptr()
+            b"Unable to join recording thread for %s (error %d)\0".as_ptr()
                 as *const ::core::ffi::c_char,
             &raw mut sname as *mut ::core::ffi::c_char,
             join_ret,
         );
-        pthread_detach(thread_handle);
+        abort();
     } else {
         (*tctx).running = 0 as ::core::ffi::c_int;
         if (*tctx).rtsp_url[0usize] as ::core::ffi::c_int != '\0' as ::core::ffi::c_int {
@@ -3423,6 +3527,7 @@ pub unsafe extern "C" fn mp4_writer_stop_recording_thread(mut writer: *mut mp4_w
             );
         }
         free(tctx as *mut ::core::ffi::c_void);
+        (*writer).thread_ctx = ::core::ptr::null_mut::<mp4_writer_thread_t>();
     }
     if (*writer).shutdown_component_id >= 0 as ::core::ffi::c_int {
         update_component_state(
@@ -3445,75 +3550,86 @@ pub unsafe extern "C" fn mp4_writer_stop_recording_thread(mut writer: *mut mp4_w
         b"Stopped RTSP reading thread for %s\0".as_ptr() as *const ::core::ffi::c_char,
         &raw mut sname as *mut ::core::ffi::c_char,
     );
+    pthread_mutex_unlock(&raw mut (*writer).thread_mutex);
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mp4_writer_is_recording(
     mut writer: *mut mp4_writer_t,
 ) -> ::core::ffi::c_int {
+    let mut thread_ctx: *const mp4_writer_thread_t = ::core::ptr::null::<mp4_writer_thread_t>();
+    let mut now: time_t = 0;
+    let mut last_packet: time_t = 0;
+    let mut inactivity_timeout: ::core::ffi::c_int = 0;
+    let mut seconds_since_last_packet: ::core::ffi::c_long = 0;
+    let mut is_recording: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
     if writer.is_null() {
         return 0 as ::core::ffi::c_int;
     }
+    pthread_mutex_lock(&raw mut (*writer).thread_mutex);
     if (*writer).is_rotating != 0 {
-        return 1 as ::core::ffi::c_int;
-    }
-    let mut thread_ctx: *const mp4_writer_thread_t =
-        (*writer).thread_ctx as *const mp4_writer_thread_t;
-    if thread_ctx.is_null() {
-        return 0 as ::core::ffi::c_int;
-    }
-    if (*thread_ctx).running == 0 {
-        return 0 as ::core::ffi::c_int;
-    }
-    let mut now: time_t = time(::core::ptr::null_mut::<time_t>());
-    let mut last_packet: time_t = (*writer).last_packet_time;
-    let mut inactivity_timeout: ::core::ffi::c_int = 45 as ::core::ffi::c_int;
-    if (*writer).segment_duration > 0 as ::core::ffi::c_int
-        && (*writer).segment_duration + 15 as ::core::ffi::c_int > inactivity_timeout
-    {
-        inactivity_timeout = (*writer).segment_duration + 15 as ::core::ffi::c_int;
-    }
-    if last_packet == 0 as time_t {
-        let mut creation_time: time_t = (*writer).creation_time;
-        if creation_time > 0 as time_t && now - creation_time > 60 as time_t {
-            _log_message_ctx(
-                log_level_t::LOG_LEVEL_DEBUG,
-                LOG_COMPONENT,
-                _log_stream_name,
-                b"MP4 recording for stream %s has been running for %ld seconds but never reported activity - considering it dead\0"
-                    .as_ptr() as *const ::core::ffi::c_char,
-                &raw mut (*writer).stream_name as *mut ::core::ffi::c_char,
-                now - creation_time,
-            );
-            return 0 as ::core::ffi::c_int;
+        is_recording = 1 as ::core::ffi::c_int;
+    } else {
+        thread_ctx = (*writer).thread_ctx as *const mp4_writer_thread_t;
+        if thread_ctx.is_null() {
+            is_recording = 0 as ::core::ffi::c_int;
+        } else if (*thread_ctx).running == 0 {
+            is_recording = 0 as ::core::ffi::c_int;
+        } else {
+            now = time(::core::ptr::null_mut::<time_t>());
+            last_packet = (*writer).last_packet_time;
+            inactivity_timeout = 45 as ::core::ffi::c_int;
+            if (*writer).segment_duration > 0 as ::core::ffi::c_int
+                && (*writer).segment_duration + 15 as ::core::ffi::c_int > inactivity_timeout
+            {
+                inactivity_timeout = (*writer).segment_duration + 15 as ::core::ffi::c_int;
+            }
+            if last_packet == 0 as time_t {
+                let mut creation_time: time_t = (*writer).creation_time;
+                if creation_time > 0 as time_t && now - creation_time > 60 as time_t {
+                    _log_message_ctx(
+                        log_level_t::LOG_LEVEL_DEBUG,
+                        LOG_COMPONENT,
+                        _log_stream_name,
+                        b"MP4 recording for stream %s has been running for %ld seconds but never reported activity - considering it dead\0"
+                            .as_ptr() as *const ::core::ffi::c_char,
+                        &raw mut (*writer).stream_name as *mut ::core::ffi::c_char,
+                        now - creation_time,
+                    );
+                    is_recording = 0 as ::core::ffi::c_int;
+                } else {
+                    is_recording = 1 as ::core::ffi::c_int;
+                }
+            } else {
+                seconds_since_last_packet = now - last_packet;
+                if seconds_since_last_packet > inactivity_timeout as ::core::ffi::c_long {
+                    _log_message_ctx(
+                        log_level_t::LOG_LEVEL_DEBUG,
+                        LOG_COMPONENT,
+                        _log_stream_name,
+                        b"MP4 recording for stream %s has had no activity in %ld seconds (timeout %d) - considering it dead\0"
+                            .as_ptr() as *const ::core::ffi::c_char,
+                        &raw mut (*writer).stream_name as *mut ::core::ffi::c_char,
+                        seconds_since_last_packet,
+                        inactivity_timeout,
+                    );
+                    is_recording = 0 as ::core::ffi::c_int;
+                } else {
+                    is_recording = 1 as ::core::ffi::c_int;
+                }
+            }
         }
-        return 1 as ::core::ffi::c_int;
     }
-    let mut seconds_since_last_packet: ::core::ffi::c_long = now - last_packet;
-    if seconds_since_last_packet > inactivity_timeout as ::core::ffi::c_long {
-        _log_message_ctx(
-            log_level_t::LOG_LEVEL_DEBUG,
-            LOG_COMPONENT,
-            _log_stream_name,
-            b"MP4 recording for stream %s has had no activity in %ld seconds (timeout %d) - considering it dead\0"
-                .as_ptr() as *const ::core::ffi::c_char,
-            &raw mut (*writer).stream_name as *mut ::core::ffi::c_char,
-            seconds_since_last_packet,
-            inactivity_timeout,
-        );
-        return 0 as ::core::ffi::c_int;
-    }
-    return 1 as ::core::ffi::c_int;
+    pthread_mutex_unlock(&raw mut (*writer).thread_mutex);
+    return is_recording;
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn mp4_writer_signal_reconnect(mut writer: *mut mp4_writer_t) {
     if writer.is_null() {
         return;
     }
+    pthread_mutex_lock(&raw mut (*writer).thread_mutex);
     let mut thread_ctx: *mut mp4_writer_thread_t = (*writer).thread_ctx;
-    if thread_ctx.is_null() {
-        return;
-    }
-    if (*thread_ctx).running != 0 {
+    if !thread_ctx.is_null() && (*thread_ctx).running != 0 {
         _log_message_ctx(
             log_level_t::LOG_LEVEL_INFO,
             LOG_COMPONENT,
@@ -3527,6 +3643,7 @@ pub unsafe extern "C" fn mp4_writer_signal_reconnect(mut writer: *mut mp4_writer
             1 as ::core::ffi::c_int,
         );
     }
+    pthread_mutex_unlock(&raw mut (*writer).thread_mutex);
 }
 pub const MAX_STREAM_NAME: ::core::ffi::c_int = 256 as ::core::ffi::c_int;
 pub const RETENTION_TIER_STANDARD: ::core::ffi::c_int = 2 as ::core::ffi::c_int;
@@ -3534,5 +3651,4 @@ pub const NULL: *mut ::core::ffi::c_void = ::core::ptr::null_mut::<::core::ffi::
 pub const r#true: ::core::ffi::c_int = 1 as ::core::ffi::c_int;
 pub const r#false: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
 pub const ETIMEDOUT: ::core::ffi::c_int = 110 as ::core::ffi::c_int;
-pub const __ATOMIC_ACQ_REL: ::core::ffi::c_int = 4 as ::core::ffi::c_int;
 pub const __ATOMIC_SEQ_CST: ::core::ffi::c_int = 5 as ::core::ffi::c_int;

@@ -155,10 +155,10 @@ pub union pthread_mutex_t {
     pub __size: [::core::ffi::c_char; 40],
     pub __align: ::core::ffi::c_long,
 }
+pub type uint64_t = u64;
 pub type sqlite_int64 = ::core::ffi::c_longlong;
 pub type sqlite3_int64 = sqlite_int64;
 pub type sqlite3_destructor_type = Option<unsafe extern "C" fn(*mut ::core::ffi::c_void) -> ()>;
-pub type uint64_t = u64;
 #[derive(Copy, Clone)]
 #[repr(C)]
 pub struct recording_metadata_t {
@@ -335,7 +335,97 @@ unsafe extern "C" fn store_detections_with_source(
         pthread_mutex_unlock(db_mutex);
         return -1 as ::core::ffi::c_int;
     }
-    let mut sql: *const ::core::ffi::c_char = b"INSERT INTO detections (stream_name, timestamp, label, confidence, x, y, width, height, track_id, zone_id, recording_id, source, event_end_time, camera_uuid) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE((SELECT camera_uuid FROM recordings WHERE id = NULLIF(?, 0)), NULLIF(?, ''), (SELECT camera_uuid FROM streams WHERE name = ?)));\0"
+    if recording_id != 0 as uint64_t
+        && !camera_uuid.is_null()
+        && *camera_uuid.offset(0isize) as ::core::ffi::c_int != '\0' as ::core::ffi::c_int
+    {
+        let mut validate_stmt: *mut sqlite3_stmt = ::core::ptr::null_mut::<sqlite3_stmt>();
+        let mut validate_sql: *const ::core::ffi::c_char =
+            b"SELECT NULLIF(camera_uuid, '') FROM recordings WHERE id = ?;\0".as_ptr()
+                as *const ::core::ffi::c_char;
+        rc = sqlite3_prepare_v2(
+            db,
+            validate_sql,
+            -1 as ::core::ffi::c_int,
+            &raw mut validate_stmt,
+            ::core::ptr::null_mut::<*const ::core::ffi::c_char>(),
+        );
+        if rc != SQLITE_OK {
+            _log_message_ctx(
+                log_level_t::LOG_LEVEL_ERROR,
+                LOG_COMPONENT,
+                _log_stream_name,
+                b"Failed to prepare recording/camera validation statement: %s\0".as_ptr()
+                    as *const ::core::ffi::c_char,
+                sqlite3_errmsg(db),
+            );
+            sqlite3_exec(
+                db,
+                b"ROLLBACK;\0".as_ptr() as *const ::core::ffi::c_char,
+                None,
+                NULL,
+                ::core::ptr::null_mut::<*mut ::core::ffi::c_char>(),
+            );
+            pthread_mutex_unlock(db_mutex);
+            return -1 as ::core::ffi::c_int;
+        }
+        sqlite3_bind_int64(
+            validate_stmt,
+            1 as ::core::ffi::c_int,
+            recording_id as sqlite3_int64,
+        );
+        rc = sqlite3_step(validate_stmt);
+        if rc == SQLITE_ROW {
+            let mut rec_camera_uuid: *const ::core::ffi::c_uchar =
+                sqlite3_column_text(validate_stmt, 0 as ::core::ffi::c_int);
+            if !rec_camera_uuid.is_null()
+                && strcmp(rec_camera_uuid as *const ::core::ffi::c_char, camera_uuid)
+                    != 0 as ::core::ffi::c_int
+            {
+                _log_message_ctx(
+                    log_level_t::LOG_LEVEL_ERROR,
+                    LOG_COMPONENT,
+                    _log_stream_name,
+                    b"Recording ID %lu belongs to camera '%s', but detection is for camera '%s'\0"
+                        .as_ptr() as *const ::core::ffi::c_char,
+                    recording_id,
+                    rec_camera_uuid as *const ::core::ffi::c_char,
+                    camera_uuid,
+                );
+                sqlite3_finalize(validate_stmt);
+                sqlite3_exec(
+                    db,
+                    b"ROLLBACK;\0".as_ptr() as *const ::core::ffi::c_char,
+                    None,
+                    NULL,
+                    ::core::ptr::null_mut::<*mut ::core::ffi::c_char>(),
+                );
+                pthread_mutex_unlock(db_mutex);
+                return -1 as ::core::ffi::c_int;
+            }
+        } else if rc != SQLITE_DONE {
+            _log_message_ctx(
+                log_level_t::LOG_LEVEL_ERROR,
+                LOG_COMPONENT,
+                _log_stream_name,
+                b"Failed to validate recording/camera UUID: %s\0".as_ptr()
+                    as *const ::core::ffi::c_char,
+                sqlite3_errmsg(db),
+            );
+            sqlite3_finalize(validate_stmt);
+            sqlite3_exec(
+                db,
+                b"ROLLBACK;\0".as_ptr() as *const ::core::ffi::c_char,
+                None,
+                NULL,
+                ::core::ptr::null_mut::<*mut ::core::ffi::c_char>(),
+            );
+            pthread_mutex_unlock(db_mutex);
+            return -1 as ::core::ffi::c_int;
+        }
+        sqlite3_finalize(validate_stmt);
+    }
+    let mut sql: *const ::core::ffi::c_char = b"INSERT INTO detections (stream_name, timestamp, label, confidence, x, y, width, height, track_id, zone_id, recording_id, source, event_end_time, camera_uuid) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, COALESCE(NULLIF(?, ''), (SELECT camera_uuid FROM streams WHERE name = ?)));\0"
         .as_ptr() as *const ::core::ffi::c_char;
     rc = sqlite3_prepare_v2(
         db,
@@ -443,14 +533,9 @@ unsafe extern "C" fn store_detections_with_source(
         } else {
             sqlite3_bind_int64(stmt, 13 as ::core::ffi::c_int, timestamp as sqlite3_int64);
         }
-        sqlite3_bind_int64(
-            stmt,
-            14 as ::core::ffi::c_int,
-            recording_id as sqlite3_int64,
-        );
         sqlite3_bind_text(
             stmt,
-            15 as ::core::ffi::c_int,
+            14 as ::core::ffi::c_int,
             if !camera_uuid.is_null() {
                 camera_uuid
             } else {
@@ -461,7 +546,7 @@ unsafe extern "C" fn store_detections_with_source(
         );
         sqlite3_bind_text(
             stmt,
-            16 as ::core::ffi::c_int,
+            15 as ::core::ffi::c_int,
             stream_name,
             -1 as ::core::ffi::c_int,
             SQLITE_STATIC,
@@ -805,7 +890,7 @@ pub unsafe extern "C" fn get_detections_from_db_time_range(
         snprintf(
             &raw mut sql as *mut ::core::ffi::c_char,
             ::core::mem::size_of::<[::core::ffi::c_char; 2048]>(),
-            b"SELECT label, confidence, x, y, width, height FROM (SELECT label, confidence, x, y, width, height, timestamp FROM detections WHERE stream_name = ? AND source != 'external_motion' AND timestamp >= ? AND timestamp <= ? UNION ALL SELECT label, confidence, x, y, width, height, timestamp FROM detections WHERE stream_name = ? AND source = 'external_motion' AND timestamp <= ? AND COALESCE(event_end_time, CAST(strftime('%%s','now') AS INTEGER)) >= ?) ORDER BY timestamp DESC LIMIT ?;\0"
+            b"SELECT label, confidence, x, y, width, height, track_id, zone_id FROM (SELECT label, confidence, x, y, width, height, track_id, zone_id, timestamp FROM detections WHERE stream_name = ? AND (source IS NULL OR source != 'external_motion') AND timestamp >= ? AND timestamp <= ? UNION ALL SELECT label, confidence, x, y, width, height, track_id, zone_id, timestamp FROM detections WHERE stream_name = ? AND source = 'external_motion' AND timestamp <= ? AND COALESCE(event_end_time, CAST(strftime('%%s','now') AS INTEGER)) >= ?) ORDER BY timestamp DESC LIMIT ?;\0"
                 .as_ptr() as *const ::core::ffi::c_char,
         );
         rc = sqlite3_prepare_v2(
@@ -857,7 +942,7 @@ pub unsafe extern "C" fn get_detections_from_db_time_range(
         snprintf(
             &raw mut sql as *mut ::core::ffi::c_char,
             ::core::mem::size_of::<[::core::ffi::c_char; 2048]>(),
-            b"SELECT label, confidence, x, y, width, height FROM (SELECT label, confidence, x, y, width, height, timestamp FROM detections WHERE stream_name = ? AND source != 'external_motion' AND timestamp >= ? UNION ALL SELECT label, confidence, x, y, width, height, timestamp FROM detections WHERE stream_name = ? AND source = 'external_motion' AND COALESCE(event_end_time, CAST(strftime('%%s','now') AS INTEGER)) >= ?) ORDER BY timestamp DESC LIMIT ?;\0"
+            b"SELECT label, confidence, x, y, width, height, track_id, zone_id FROM (SELECT label, confidence, x, y, width, height, track_id, zone_id, timestamp FROM detections WHERE stream_name = ? AND (source IS NULL OR source != 'external_motion') AND timestamp >= ? UNION ALL SELECT label, confidence, x, y, width, height, track_id, zone_id, timestamp FROM detections WHERE stream_name = ? AND source = 'external_motion' AND COALESCE(event_end_time, CAST(strftime('%%s','now') AS INTEGER)) >= ?) ORDER BY timestamp DESC LIMIT ?;\0"
                 .as_ptr() as *const ::core::ffi::c_char,
         );
         rc = sqlite3_prepare_v2(
@@ -907,7 +992,7 @@ pub unsafe extern "C" fn get_detections_from_db_time_range(
         snprintf(
             &raw mut sql as *mut ::core::ffi::c_char,
             ::core::mem::size_of::<[::core::ffi::c_char; 2048]>(),
-            b"SELECT label, confidence, x, y, width, height FROM detections WHERE stream_name = ? AND timestamp <= ? ORDER BY timestamp DESC LIMIT ?;\0"
+            b"SELECT label, confidence, x, y, width, height, track_id, zone_id FROM detections WHERE stream_name = ? AND timestamp <= ? ORDER BY timestamp DESC LIMIT ?;\0"
                 .as_ptr() as *const ::core::ffi::c_char,
         );
         rc = sqlite3_prepare_v2(
@@ -952,7 +1037,7 @@ pub unsafe extern "C" fn get_detections_from_db_time_range(
         snprintf(
             &raw mut sql as *mut ::core::ffi::c_char,
             ::core::mem::size_of::<[::core::ffi::c_char; 2048]>(),
-            b"SELECT label, confidence, x, y, width, height FROM (SELECT label, confidence, x, y, width, height, timestamp FROM detections WHERE stream_name = ? AND source != 'external_motion' AND timestamp >= ? UNION ALL SELECT label, confidence, x, y, width, height, timestamp FROM detections WHERE stream_name = ? AND source = 'external_motion' AND COALESCE(event_end_time, CAST(strftime('%%s','now') AS INTEGER)) >= ?) ORDER BY timestamp DESC LIMIT ?;\0"
+            b"SELECT label, confidence, x, y, width, height, track_id, zone_id FROM (SELECT label, confidence, x, y, width, height, track_id, zone_id, timestamp FROM detections WHERE stream_name = ? AND (source IS NULL OR source != 'external_motion') AND timestamp >= ? UNION ALL SELECT label, confidence, x, y, width, height, track_id, zone_id, timestamp FROM detections WHERE stream_name = ? AND source = 'external_motion' AND COALESCE(event_end_time, CAST(strftime('%%s','now') AS INTEGER)) >= ?) ORDER BY timestamp DESC LIMIT ?;\0"
                 .as_ptr() as *const ::core::ffi::c_char,
         );
         rc = sqlite3_prepare_v2(
@@ -1002,7 +1087,7 @@ pub unsafe extern "C" fn get_detections_from_db_time_range(
         snprintf(
             &raw mut sql as *mut ::core::ffi::c_char,
             ::core::mem::size_of::<[::core::ffi::c_char; 2048]>(),
-            b"SELECT label, confidence, x, y, width, height FROM detections WHERE stream_name = ? ORDER BY timestamp DESC LIMIT ?;\0"
+            b"SELECT label, confidence, x, y, width, height, track_id, zone_id FROM detections WHERE stream_name = ? ORDER BY timestamp DESC LIMIT ?;\0"
                 .as_ptr() as *const ::core::ffi::c_char,
         );
         rc = sqlite3_prepare_v2(
@@ -1033,7 +1118,11 @@ pub unsafe extern "C" fn get_detections_from_db_time_range(
         sqlite3_bind_int(stmt, 2 as ::core::ffi::c_int, MAX_DETECTIONS);
     }
     let mut count: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
-    while sqlite3_step(stmt) == SQLITE_ROW && count < MAX_DETECTIONS {
+    let mut step_rc: ::core::ffi::c_int = SQLITE_ROW;
+    while count < MAX_DETECTIONS && {
+        step_rc = sqlite3_step(stmt);
+        step_rc == SQLITE_ROW
+    } {
         let mut label: *const ::core::ffi::c_char =
             sqlite3_column_text(stmt, 0 as ::core::ffi::c_int) as *const ::core::ffi::c_char;
         let mut confidence: ::core::ffi::c_float =
@@ -1070,7 +1159,37 @@ pub unsafe extern "C" fn get_detections_from_db_time_range(
         (*result).detections[count as usize].y = y;
         (*result).detections[count as usize].width = width;
         (*result).detections[count as usize].height = height;
+        (*result).detections[count as usize].track_id =
+            if sqlite3_column_type(stmt, 6 as ::core::ffi::c_int) == SQLITE_NULL {
+                -1 as ::core::ffi::c_int
+            } else {
+                sqlite3_column_int(stmt, 6 as ::core::ffi::c_int)
+            };
+        let mut zone_id: *const ::core::ffi::c_char =
+            sqlite3_column_text(stmt, 7 as ::core::ffi::c_int) as *const ::core::ffi::c_char;
+        if !zone_id.is_null() {
+            safe_strcpy(
+                &raw mut (*(&raw mut (*result).detections as *mut detection_t)
+                    .offset(count as isize))
+                .zone_id as *mut ::core::ffi::c_char,
+                zone_id,
+                ::core::mem::size_of::<[::core::ffi::c_char; 32]>(),
+                0 as size_t,
+            );
+        }
         count += 1;
+    }
+    if step_rc != SQLITE_DONE && !(count == MAX_DETECTIONS && step_rc == SQLITE_ROW) {
+        _log_message_ctx(
+            log_level_t::LOG_LEVEL_ERROR,
+            LOG_COMPONENT,
+            _log_stream_name,
+            b"Failed to execute detection query: %s\0".as_ptr() as *const ::core::ffi::c_char,
+            sqlite3_errmsg(db),
+        );
+        sqlite3_finalize(stmt);
+        pthread_mutex_unlock(db_mutex);
+        return -1 as ::core::ffi::c_int;
     }
     (*result).count = count;
     sqlite3_finalize(stmt);
@@ -1117,7 +1236,7 @@ unsafe extern "C" fn read_detection_rows(
         snprintf(
             &raw mut sql as *mut ::core::ffi::c_char,
             ::core::mem::size_of::<[::core::ffi::c_char; 2048]>(),
-            b"SELECT timestamp, interval_end, label, confidence, x, y, width, height FROM (SELECT timestamp, COALESCE(event_end_time, timestamp) AS interval_end, label, confidence, x, y, width, height FROM detections WHERE stream_name = ? AND source != 'external_motion' AND timestamp >= ? AND timestamp <= ? UNION ALL SELECT timestamp, COALESCE(event_end_time, CAST(strftime('%%s','now') AS INTEGER)) AS interval_end, label, confidence, x, y, width, height FROM detections WHERE stream_name = ? AND source = 'external_motion' AND timestamp <= ? AND COALESCE(event_end_time, CAST(strftime('%%s','now') AS INTEGER)) >= ?) ORDER BY timestamp DESC LIMIT ?;\0"
+            b"SELECT timestamp, interval_end, label, confidence, x, y, width, height, track_id, zone_id FROM (SELECT timestamp, COALESCE(event_end_time, timestamp) AS interval_end, label, confidence, x, y, width, height, track_id, zone_id FROM detections WHERE stream_name = ? AND (source IS NULL OR source != 'external_motion') AND timestamp >= ? AND timestamp <= ? UNION ALL SELECT timestamp, COALESCE(event_end_time, CAST(strftime('%%s','now') AS INTEGER)) AS interval_end, label, confidence, x, y, width, height, track_id, zone_id FROM detections WHERE stream_name = ? AND source = 'external_motion' AND timestamp <= ? AND COALESCE(event_end_time, CAST(strftime('%%s','now') AS INTEGER)) >= ?) ORDER BY timestamp DESC LIMIT ?;\0"
                 .as_ptr() as *const ::core::ffi::c_char,
         );
         rc = sqlite3_prepare_v2(
@@ -1160,7 +1279,7 @@ unsafe extern "C" fn read_detection_rows(
         snprintf(
             &raw mut sql as *mut ::core::ffi::c_char,
             ::core::mem::size_of::<[::core::ffi::c_char; 2048]>(),
-            b"SELECT timestamp, interval_end, label, confidence, x, y, width, height FROM (SELECT timestamp, COALESCE(event_end_time, timestamp) AS interval_end, label, confidence, x, y, width, height FROM detections WHERE stream_name = ? AND source != 'external_motion' AND timestamp >= ? UNION ALL SELECT timestamp, COALESCE(event_end_time, CAST(strftime('%%s','now') AS INTEGER)) AS interval_end, label, confidence, x, y, width, height FROM detections WHERE stream_name = ? AND source = 'external_motion' AND COALESCE(event_end_time, CAST(strftime('%%s','now') AS INTEGER)) >= ?) ORDER BY timestamp DESC LIMIT ?;\0"
+            b"SELECT timestamp, interval_end, label, confidence, x, y, width, height, track_id, zone_id FROM (SELECT timestamp, COALESCE(event_end_time, timestamp) AS interval_end, label, confidence, x, y, width, height, track_id, zone_id FROM detections WHERE stream_name = ? AND (source IS NULL OR source != 'external_motion') AND timestamp >= ? UNION ALL SELECT timestamp, COALESCE(event_end_time, CAST(strftime('%%s','now') AS INTEGER)) AS interval_end, label, confidence, x, y, width, height, track_id, zone_id FROM detections WHERE stream_name = ? AND source = 'external_motion' AND COALESCE(event_end_time, CAST(strftime('%%s','now') AS INTEGER)) >= ?) ORDER BY timestamp DESC LIMIT ?;\0"
                 .as_ptr() as *const ::core::ffi::c_char,
         );
         rc = sqlite3_prepare_v2(
@@ -1201,7 +1320,7 @@ unsafe extern "C" fn read_detection_rows(
         snprintf(
             &raw mut sql as *mut ::core::ffi::c_char,
             ::core::mem::size_of::<[::core::ffi::c_char; 2048]>(),
-            b"SELECT timestamp, COALESCE(event_end_time, CAST(strftime('%%s','now') AS INTEGER)), label, confidence, x, y, width, height FROM detections WHERE stream_name = ? AND timestamp <= ? ORDER BY timestamp DESC LIMIT ?;\0"
+            b"SELECT timestamp, COALESCE(event_end_time, CASE WHEN source = 'external_motion' THEN CAST(strftime('%%s','now') AS INTEGER) ELSE timestamp END), label, confidence, x, y, width, height, track_id, zone_id FROM detections WHERE stream_name = ? AND timestamp <= ? ORDER BY timestamp DESC LIMIT ?;\0"
                 .as_ptr() as *const ::core::ffi::c_char,
         );
         rc = sqlite3_prepare_v2(
@@ -1235,7 +1354,7 @@ unsafe extern "C" fn read_detection_rows(
         snprintf(
             &raw mut sql as *mut ::core::ffi::c_char,
             ::core::mem::size_of::<[::core::ffi::c_char; 2048]>(),
-            b"SELECT timestamp, interval_end, label, confidence, x, y, width, height FROM (SELECT timestamp, COALESCE(event_end_time, timestamp) AS interval_end, label, confidence, x, y, width, height FROM detections WHERE stream_name = ? AND source != 'external_motion' AND timestamp >= ? UNION ALL SELECT timestamp, COALESCE(event_end_time, CAST(strftime('%%s','now') AS INTEGER)) AS interval_end, label, confidence, x, y, width, height FROM detections WHERE stream_name = ? AND source = 'external_motion' AND COALESCE(event_end_time, CAST(strftime('%%s','now') AS INTEGER)) >= ?) ORDER BY timestamp DESC LIMIT ?;\0"
+            b"SELECT timestamp, interval_end, label, confidence, x, y, width, height, track_id, zone_id FROM (SELECT timestamp, COALESCE(event_end_time, timestamp) AS interval_end, label, confidence, x, y, width, height, track_id, zone_id FROM detections WHERE stream_name = ? AND (source IS NULL OR source != 'external_motion') AND timestamp >= ? UNION ALL SELECT timestamp, COALESCE(event_end_time, CAST(strftime('%%s','now') AS INTEGER)) AS interval_end, label, confidence, x, y, width, height, track_id, zone_id FROM detections WHERE stream_name = ? AND source = 'external_motion' AND COALESCE(event_end_time, CAST(strftime('%%s','now') AS INTEGER)) >= ?) ORDER BY timestamp DESC LIMIT ?;\0"
                 .as_ptr() as *const ::core::ffi::c_char,
         );
         rc = sqlite3_prepare_v2(
@@ -1276,7 +1395,7 @@ unsafe extern "C" fn read_detection_rows(
         snprintf(
             &raw mut sql as *mut ::core::ffi::c_char,
             ::core::mem::size_of::<[::core::ffi::c_char; 2048]>(),
-            b"SELECT timestamp, COALESCE(event_end_time, CAST(strftime('%%s','now') AS INTEGER)), label, confidence, x, y, width, height FROM detections WHERE stream_name = ? ORDER BY timestamp DESC LIMIT ?;\0"
+            b"SELECT timestamp, COALESCE(event_end_time, CASE WHEN source = 'external_motion' THEN CAST(strftime('%%s','now') AS INTEGER) ELSE timestamp END), label, confidence, x, y, width, height, track_id, zone_id FROM detections WHERE stream_name = ? ORDER BY timestamp DESC LIMIT ?;\0"
                 .as_ptr() as *const ::core::ffi::c_char,
         );
         rc = sqlite3_prepare_v2(
@@ -1341,6 +1460,24 @@ unsafe extern "C" fn read_detection_rows(
                 sqlite3_column_double(stmt, 6 as ::core::ffi::c_int) as ::core::ffi::c_float;
             (*detection).height =
                 sqlite3_column_double(stmt, 7 as ::core::ffi::c_int) as ::core::ffi::c_float;
+            (*detection).track_id =
+                if sqlite3_column_type(stmt, 8 as ::core::ffi::c_int) == SQLITE_NULL {
+                    -1 as ::core::ffi::c_int
+                } else {
+                    sqlite3_column_int(stmt, 8 as ::core::ffi::c_int)
+                };
+            let mut zone_id: *const ::core::ffi::c_char =
+                sqlite3_column_text(stmt, 9 as ::core::ffi::c_int) as *const ::core::ffi::c_char;
+            safe_strcpy(
+                &raw mut (*detection).zone_id as *mut ::core::ffi::c_char,
+                if !zone_id.is_null() {
+                    zone_id
+                } else {
+                    b"\0".as_ptr() as *const ::core::ffi::c_char
+                },
+                ::core::mem::size_of::<[::core::ffi::c_char; 32]>(),
+                0 as size_t,
+            );
         }
         count += 1;
     }
@@ -1359,39 +1496,6 @@ unsafe extern "C" fn read_detection_rows(
         (*result).count = count;
     }
     return count;
-}
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn get_detection_time_ranges(
-    mut stream_name: *const ::core::ffi::c_char,
-    mut result: *const detection_result_t,
-    mut timestamps: *mut time_t,
-    mut end_timestamps: *mut time_t,
-    mut max_age: uint64_t,
-    mut start_time: time_t,
-    mut end_time: time_t,
-) -> ::core::ffi::c_int {
-    if result.is_null() {
-        return -1 as ::core::ffi::c_int;
-    }
-    let mut mutex: *mut pthread_mutex_t = get_db_mutex();
-    pthread_mutex_lock(mutex);
-    let mut count: ::core::ffi::c_int = read_detection_rows(
-        get_db_handle(),
-        stream_name,
-        (*result).count,
-        ::core::ptr::null_mut::<detection_result_t>(),
-        timestamps,
-        end_timestamps,
-        max_age,
-        start_time,
-        end_time,
-    );
-    pthread_mutex_unlock(mutex);
-    return if count < 0 as ::core::ffi::c_int {
-        -1 as ::core::ffi::c_int
-    } else {
-        0 as ::core::ffi::c_int
-    };
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn get_detection_results_for_camera_readonly(
@@ -1427,12 +1531,58 @@ pub unsafe extern "C" fn get_detection_results_for_camera_readonly(
     if start_time <= 0 as time_t && end_time <= 0 as time_t && max_age > 0 as uint64_t {
         lower = now - max_age as time_t;
     }
-    let mut sql: *const ::core::ffi::c_char = b"SELECT timestamp, COALESCE(event_end_time, CASE WHEN source='external_motion' THEN ?5 ELSE timestamp END), label,confidence,x,y,width,height FROM detections WHERE (camera_uuid=?1 OR ((camera_uuid IS NULL OR camera_uuid='') AND stream_name=?2)) AND (?3<=0 OR (source='external_motion' AND COALESCE(event_end_time,?5)>=?3) OR (source!='external_motion' AND timestamp>=?3)) AND (?4<=0 OR timestamp<=?4) ORDER BY timestamp DESC LIMIT ?6\0"
-        .as_ptr() as *const ::core::ffi::c_char;
+    let mut sql: [::core::ffi::c_char; 2048] = [0; 2048];
+    let mut offset: ::core::ffi::c_int = snprintf(
+        &raw mut sql as *mut ::core::ffi::c_char,
+        ::core::mem::size_of::<[::core::ffi::c_char; 2048]>(),
+        b"SELECT timestamp, event_end, label, confidence, x, y, width, height, track_id, zone_id FROM (SELECT timestamp, timestamp AS event_end, label, confidence, x, y, width, height, track_id, zone_id FROM detections WHERE (camera_uuid=?1 OR ((camera_uuid IS NULL OR camera_uuid='') AND stream_name=?2)) AND (source IS NULL OR source!='external_motion') \0"
+            .as_ptr() as *const ::core::ffi::c_char,
+    );
+    if lower > 0 as time_t {
+        offset += snprintf(
+            (&raw mut sql as *mut ::core::ffi::c_char).offset(offset as isize),
+            ::core::mem::size_of::<[::core::ffi::c_char; 2048]>().wrapping_sub(offset as size_t),
+            b"AND timestamp>=?3 \0".as_ptr() as *const ::core::ffi::c_char,
+        );
+    }
+    if end_time > 0 as time_t {
+        offset += snprintf(
+            (&raw mut sql as *mut ::core::ffi::c_char).offset(offset as isize),
+            ::core::mem::size_of::<[::core::ffi::c_char; 2048]>().wrapping_sub(offset as size_t),
+            b"AND timestamp<=?4 \0".as_ptr() as *const ::core::ffi::c_char,
+        );
+    }
+    offset
+        += snprintf(
+            (&raw mut sql as *mut ::core::ffi::c_char).offset(offset as isize),
+            ::core::mem::size_of::<[::core::ffi::c_char; 2048]>()
+                .wrapping_sub(offset as size_t),
+            b"UNION ALL SELECT timestamp, COALESCE(event_end_time, ?5) AS event_end, label, confidence, x, y, width, height, track_id, zone_id FROM detections WHERE (camera_uuid=?1 OR ((camera_uuid IS NULL OR camera_uuid='') AND stream_name=?2)) AND source='external_motion' \0"
+                .as_ptr() as *const ::core::ffi::c_char,
+        );
+    if lower > 0 as time_t {
+        offset += snprintf(
+            (&raw mut sql as *mut ::core::ffi::c_char).offset(offset as isize),
+            ::core::mem::size_of::<[::core::ffi::c_char; 2048]>().wrapping_sub(offset as size_t),
+            b"AND COALESCE(event_end_time, ?5)>=?3 \0".as_ptr() as *const ::core::ffi::c_char,
+        );
+    }
+    if end_time > 0 as time_t {
+        offset += snprintf(
+            (&raw mut sql as *mut ::core::ffi::c_char).offset(offset as isize),
+            ::core::mem::size_of::<[::core::ffi::c_char; 2048]>().wrapping_sub(offset as size_t),
+            b"AND timestamp<=?4 \0".as_ptr() as *const ::core::ffi::c_char,
+        );
+    }
+    snprintf(
+        (&raw mut sql as *mut ::core::ffi::c_char).offset(offset as isize),
+        ::core::mem::size_of::<[::core::ffi::c_char; 2048]>().wrapping_sub(offset as size_t),
+        b") ORDER BY timestamp DESC LIMIT ?6\0".as_ptr() as *const ::core::ffi::c_char,
+    );
     let mut statement: *mut sqlite3_stmt = ::core::ptr::null_mut::<sqlite3_stmt>();
     let mut rc: ::core::ffi::c_int = sqlite3_prepare_v2(
         connection,
-        sql,
+        &raw mut sql as *mut ::core::ffi::c_char,
         -1 as ::core::ffi::c_int,
         &raw mut statement,
         ::core::ptr::null_mut::<*const ::core::ffi::c_char>(),
@@ -1458,12 +1608,16 @@ pub unsafe extern "C" fn get_detection_results_for_camera_readonly(
                 Option<unsafe extern "C" fn(*mut ::core::ffi::c_void) -> ()>,
             >(-1 as ::core::ffi::c_int as ::libc::intptr_t),
         );
-        sqlite3_bind_int64(statement, 3 as ::core::ffi::c_int, lower as sqlite3_int64);
-        sqlite3_bind_int64(
-            statement,
-            4 as ::core::ffi::c_int,
-            end_time as sqlite3_int64,
-        );
+        if lower > 0 as time_t {
+            sqlite3_bind_int64(statement, 3 as ::core::ffi::c_int, lower as sqlite3_int64);
+        }
+        if end_time > 0 as time_t {
+            sqlite3_bind_int64(
+                statement,
+                4 as ::core::ffi::c_int,
+                end_time as sqlite3_int64,
+            );
+        }
         sqlite3_bind_int64(statement, 5 as ::core::ffi::c_int, now as sqlite3_int64);
         sqlite3_bind_int(statement, 6 as ::core::ffi::c_int, MAX_DETECTIONS);
         loop {
@@ -1503,6 +1657,25 @@ pub unsafe extern "C" fn get_detection_results_for_camera_readonly(
                 sqlite3_column_double(statement, 6 as ::core::ffi::c_int) as ::core::ffi::c_float;
             (*detection).height =
                 sqlite3_column_double(statement, 7 as ::core::ffi::c_int) as ::core::ffi::c_float;
+            (*detection).track_id =
+                if sqlite3_column_type(statement, 8 as ::core::ffi::c_int) == SQLITE_NULL {
+                    -1 as ::core::ffi::c_int
+                } else {
+                    sqlite3_column_int(statement, 8 as ::core::ffi::c_int)
+                };
+            let mut zone_id: *const ::core::ffi::c_char =
+                sqlite3_column_text(statement, 9 as ::core::ffi::c_int)
+                    as *const ::core::ffi::c_char;
+            safe_strcpy(
+                &raw mut (*detection).zone_id as *mut ::core::ffi::c_char,
+                if !zone_id.is_null() {
+                    zone_id
+                } else {
+                    b"\0".as_ptr() as *const ::core::ffi::c_char
+                },
+                ::core::mem::size_of::<[::core::ffi::c_char; 32]>(),
+                0 as size_t,
+            );
             (*result).count += 1;
         }
     }
@@ -1554,25 +1727,6 @@ pub unsafe extern "C" fn get_detection_results_readonly(
     );
     db_close_readonly_connection(connection);
     return count;
-}
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn get_detection_timestamps(
-    mut stream_name: *const ::core::ffi::c_char,
-    mut result: *const detection_result_t,
-    mut timestamps: *mut time_t,
-    mut max_age: uint64_t,
-    mut start_time: time_t,
-    mut end_time: time_t,
-) -> ::core::ffi::c_int {
-    return get_detection_time_ranges(
-        stream_name,
-        result,
-        timestamps,
-        ::core::ptr::null_mut::<time_t>(),
-        max_age,
-        start_time,
-        end_time,
-    );
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn get_detections_from_db(
@@ -1629,7 +1783,7 @@ pub unsafe extern "C" fn has_detections_in_time_range(
         end_time as ::core::ffi::c_longlong,
     );
     pthread_mutex_lock(db_mutex);
-    let mut sql: *const ::core::ffi::c_char = b"SELECT (EXISTS(SELECT 1 FROM detections WHERE stream_name = ? AND source != 'external_motion' AND timestamp >= ? AND timestamp <= ? LIMIT 1) OR EXISTS(SELECT 1 FROM detections WHERE stream_name = ? AND source = 'external_motion' AND timestamp <= ? AND COALESCE(event_end_time, CAST(strftime('%s','now') AS INTEGER)) >= ? LIMIT 1));\0"
+    let mut sql: *const ::core::ffi::c_char = b"SELECT (EXISTS(SELECT 1 FROM detections WHERE stream_name = ? AND (source IS NULL OR source != 'external_motion') AND timestamp >= ? AND timestamp <= ? LIMIT 1) OR EXISTS(SELECT 1 FROM detections WHERE stream_name = ? AND source = 'external_motion' AND timestamp <= ? AND COALESCE(event_end_time, CAST(strftime('%s','now') AS INTEGER)) >= ? LIMIT 1));\0"
         .as_ptr() as *const ::core::ffi::c_char;
     rc = sqlite3_prepare_v2(
         db,
@@ -1696,59 +1850,80 @@ pub unsafe extern "C" fn has_detections_in_time_range(
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn delete_old_detections(mut max_age: uint64_t) -> ::core::ffi::c_int {
-    let mut rc: ::core::ffi::c_int = 0;
-    let mut stmt: *mut sqlite3_stmt = ::core::ptr::null_mut::<sqlite3_stmt>();
     let mut deleted_count: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
-    let mut db: *mut sqlite3 = get_db_handle();
+    let batch_size: ::core::ffi::c_int = 1000 as ::core::ffi::c_int;
     let mut db_mutex: *mut pthread_mutex_t = get_db_mutex();
-    if db.is_null() {
-        _log_message_ctx(
-            log_level_t::LOG_LEVEL_ERROR,
-            LOG_COMPONENT,
-            _log_stream_name,
-            b"Database not initialized\0".as_ptr() as *const ::core::ffi::c_char,
-        );
-        return -1 as ::core::ffi::c_int;
-    }
-    pthread_mutex_lock(db_mutex);
-    let mut sql: *const ::core::ffi::c_char = b"DELETE FROM detections WHERE CASE WHEN source = 'external_motion' AND event_end_time IS NULL THEN CAST(strftime('%s','now') AS INTEGER) ELSE COALESCE(event_end_time, timestamp) END < ?;\0"
-        .as_ptr() as *const ::core::ffi::c_char;
-    rc = sqlite3_prepare_v2(
-        db,
-        sql,
-        -1 as ::core::ffi::c_int,
-        &raw mut stmt,
-        ::core::ptr::null_mut::<*const ::core::ffi::c_char>(),
-    );
-    if rc != SQLITE_OK {
-        _log_message_ctx(
-            log_level_t::LOG_LEVEL_ERROR,
-            LOG_COMPONENT,
-            _log_stream_name,
-            b"Failed to prepare statement: %s\0".as_ptr() as *const ::core::ffi::c_char,
-            sqlite3_errmsg(db),
-        );
-        pthread_mutex_unlock(db_mutex);
-        return -1 as ::core::ffi::c_int;
-    }
     let mut cutoff_time: time_t = time(::core::ptr::null_mut::<time_t>()) - max_age as time_t;
-    sqlite3_bind_int64(stmt, 1 as ::core::ffi::c_int, cutoff_time as sqlite3_int64);
-    rc = sqlite3_step(stmt);
-    if rc != SQLITE_DONE {
-        _log_message_ctx(
-            log_level_t::LOG_LEVEL_ERROR,
-            LOG_COMPONENT,
-            _log_stream_name,
-            b"Failed to delete old detections: %s\0".as_ptr() as *const ::core::ffi::c_char,
-            sqlite3_errmsg(db),
-        );
-        sqlite3_finalize(stmt);
-        pthread_mutex_unlock(db_mutex);
-        return -1 as ::core::ffi::c_int;
+    let mut queries: [*const ::core::ffi::c_char; 2] = [
+        b"DELETE FROM detections WHERE id IN (SELECT id FROM detections WHERE event_end_time IS NOT NULL AND event_end_time < ? ORDER BY event_end_time LIMIT ?);\0"
+            .as_ptr() as *const ::core::ffi::c_char,
+        b"DELETE FROM detections WHERE id IN (SELECT id FROM detections WHERE event_end_time IS NULL AND (source IS NULL OR source != 'external_motion') AND timestamp < ? ORDER BY timestamp LIMIT ?);\0"
+            .as_ptr() as *const ::core::ffi::c_char,
+    ];
+    let mut phase: size_t = 0 as size_t;
+    while phase
+        < ::core::mem::size_of::<[*const ::core::ffi::c_char; 2]>()
+            .wrapping_div(::core::mem::size_of::<*const ::core::ffi::c_char>())
+    {
+        let mut batch_deleted: ::core::ffi::c_int = 0;
+        loop {
+            pthread_mutex_lock(db_mutex);
+            let mut db: *mut sqlite3 = get_db_handle();
+            if db.is_null() {
+                pthread_mutex_unlock(db_mutex);
+                _log_message_ctx(
+                    log_level_t::LOG_LEVEL_ERROR,
+                    LOG_COMPONENT,
+                    _log_stream_name,
+                    b"Database not initialized\0".as_ptr() as *const ::core::ffi::c_char,
+                );
+                return -1 as ::core::ffi::c_int;
+            }
+            let mut stmt: *mut sqlite3_stmt = ::core::ptr::null_mut::<sqlite3_stmt>();
+            let mut rc: ::core::ffi::c_int = sqlite3_prepare_v2(
+                db,
+                queries[phase],
+                -1 as ::core::ffi::c_int,
+                &raw mut stmt,
+                ::core::ptr::null_mut::<*const ::core::ffi::c_char>(),
+            );
+            if rc != SQLITE_OK {
+                _log_message_ctx(
+                    log_level_t::LOG_LEVEL_ERROR,
+                    LOG_COMPONENT,
+                    _log_stream_name,
+                    b"Failed to prepare detection retention statement: %s\0".as_ptr()
+                        as *const ::core::ffi::c_char,
+                    sqlite3_errmsg(db),
+                );
+                pthread_mutex_unlock(db_mutex);
+                return -1 as ::core::ffi::c_int;
+            }
+            sqlite3_bind_int64(stmt, 1 as ::core::ffi::c_int, cutoff_time as sqlite3_int64);
+            sqlite3_bind_int(stmt, 2 as ::core::ffi::c_int, batch_size);
+            rc = sqlite3_step(stmt);
+            if rc != SQLITE_DONE {
+                _log_message_ctx(
+                    log_level_t::LOG_LEVEL_ERROR,
+                    LOG_COMPONENT,
+                    _log_stream_name,
+                    b"Failed to delete old detections: %s\0".as_ptr() as *const ::core::ffi::c_char,
+                    sqlite3_errmsg(db),
+                );
+                sqlite3_finalize(stmt);
+                pthread_mutex_unlock(db_mutex);
+                return -1 as ::core::ffi::c_int;
+            }
+            batch_deleted = sqlite3_changes(db);
+            sqlite3_finalize(stmt);
+            pthread_mutex_unlock(db_mutex);
+            deleted_count += batch_deleted;
+            if batch_deleted != batch_size {
+                break;
+            }
+        }
+        phase = phase.wrapping_add(1);
     }
-    deleted_count = sqlite3_changes(db);
-    sqlite3_finalize(stmt);
-    pthread_mutex_unlock(db_mutex);
     _log_message_ctx(
         log_level_t::LOG_LEVEL_INFO,
         LOG_COMPONENT,
@@ -1785,11 +1960,15 @@ pub unsafe extern "C" fn delete_old_detections_for_stream(
         return -1 as ::core::ffi::c_int;
     }
     pthread_mutex_lock(db_mutex);
-    let mut sql: *const ::core::ffi::c_char = b"DELETE FROM detections WHERE id IN (  SELECT id FROM detections  WHERE stream_name = ?    AND CASE WHEN source = 'external_motion' AND event_end_time IS NULL             THEN CAST(strftime('%s','now') AS INTEGER)             ELSE COALESCE(event_end_time, timestamp) END < ?  LIMIT ?);\0"
+    let mut sql_closed_intervals: *const ::core::ffi::c_char = b"DELETE FROM detections WHERE id IN (  SELECT id FROM detections  WHERE stream_name = ?    AND event_end_time IS NOT NULL    AND event_end_time < ?  LIMIT ?);\0"
         .as_ptr() as *const ::core::ffi::c_char;
+    let mut sql_points_non_external_motion: *const ::core::ffi::c_char = b"DELETE FROM detections WHERE id IN (  SELECT id FROM detections  WHERE stream_name = ?    AND event_end_time IS NULL    AND (source IS NULL OR source != 'external_motion')    AND timestamp < ?  LIMIT ?);\0"
+        .as_ptr() as *const ::core::ffi::c_char;
+    let mut cutoff_time: time_t = time(::core::ptr::null_mut::<time_t>()) - max_age as time_t;
+    let mut remaining: ::core::ffi::c_int = batch_limit;
     rc = sqlite3_prepare_v2(
         db,
-        sql,
+        sql_closed_intervals,
         -1 as ::core::ffi::c_int,
         &raw mut stmt,
         ::core::ptr::null_mut::<*const ::core::ffi::c_char>(),
@@ -1799,14 +1978,13 @@ pub unsafe extern "C" fn delete_old_detections_for_stream(
             log_level_t::LOG_LEVEL_ERROR,
             LOG_COMPONENT,
             _log_stream_name,
-            b"Failed to prepare detection prune statement: %s\0".as_ptr()
+            b"Failed to prepare closed-interval prune statement: %s\0".as_ptr()
                 as *const ::core::ffi::c_char,
             sqlite3_errmsg(db),
         );
         pthread_mutex_unlock(db_mutex);
         return -1 as ::core::ffi::c_int;
     }
-    let mut cutoff_time: time_t = time(::core::ptr::null_mut::<time_t>()) - max_age as time_t;
     sqlite3_bind_text(
         stmt,
         1 as ::core::ffi::c_int,
@@ -1815,7 +1993,7 @@ pub unsafe extern "C" fn delete_old_detections_for_stream(
         SQLITE_STATIC,
     );
     sqlite3_bind_int64(stmt, 2 as ::core::ffi::c_int, cutoff_time as sqlite3_int64);
-    sqlite3_bind_int(stmt, 3 as ::core::ffi::c_int, batch_limit);
+    sqlite3_bind_int(stmt, 3 as ::core::ffi::c_int, remaining);
     rc = sqlite3_step(stmt);
     if rc != SQLITE_DONE {
         _log_message_ctx(
@@ -1833,6 +2011,54 @@ pub unsafe extern "C" fn delete_old_detections_for_stream(
     }
     deleted_count = sqlite3_changes(db);
     sqlite3_finalize(stmt);
+    remaining -= deleted_count;
+    if remaining > 0 as ::core::ffi::c_int {
+        rc = sqlite3_prepare_v2(
+            db,
+            sql_points_non_external_motion,
+            -1 as ::core::ffi::c_int,
+            &raw mut stmt,
+            ::core::ptr::null_mut::<*const ::core::ffi::c_char>(),
+        );
+        if rc != SQLITE_OK {
+            _log_message_ctx(
+                log_level_t::LOG_LEVEL_ERROR,
+                LOG_COMPONENT,
+                _log_stream_name,
+                b"Failed to prepare point-detection prune statement: %s\0".as_ptr()
+                    as *const ::core::ffi::c_char,
+                sqlite3_errmsg(db),
+            );
+            pthread_mutex_unlock(db_mutex);
+            return -1 as ::core::ffi::c_int;
+        }
+        sqlite3_bind_text(
+            stmt,
+            1 as ::core::ffi::c_int,
+            stream_name,
+            -1 as ::core::ffi::c_int,
+            SQLITE_STATIC,
+        );
+        sqlite3_bind_int64(stmt, 2 as ::core::ffi::c_int, cutoff_time as sqlite3_int64);
+        sqlite3_bind_int(stmt, 3 as ::core::ffi::c_int, remaining);
+        rc = sqlite3_step(stmt);
+        if rc != SQLITE_DONE {
+            _log_message_ctx(
+                log_level_t::LOG_LEVEL_ERROR,
+                LOG_COMPONENT,
+                _log_stream_name,
+                b"Failed to prune point detections for stream %s: %s\0".as_ptr()
+                    as *const ::core::ffi::c_char,
+                stream_name,
+                sqlite3_errmsg(db),
+            );
+            sqlite3_finalize(stmt);
+            pthread_mutex_unlock(db_mutex);
+            return -1 as ::core::ffi::c_int;
+        }
+        deleted_count += sqlite3_changes(db);
+        sqlite3_finalize(stmt);
+    }
     pthread_mutex_unlock(db_mutex);
     return deleted_count;
 }
@@ -1874,7 +2100,7 @@ pub unsafe extern "C" fn get_detection_labels_summary(
         (max_labels as size_t).wrapping_mul(::core::mem::size_of::<detection_label_summary_t>()),
     );
     pthread_mutex_lock(db_mutex);
-    let mut sql: *const ::core::ffi::c_char = b"SELECT label, SUM(cnt) AS cnt FROM (SELECT label, COUNT(*) AS cnt FROM detections WHERE stream_name = ? AND source != 'external_motion' AND timestamp >= ? AND timestamp <= ? GROUP BY label UNION ALL SELECT label, COUNT(*) AS cnt FROM detections WHERE stream_name = ? AND source = 'external_motion' AND timestamp <= ? AND COALESCE(event_end_time, CAST(strftime('%s','now') AS INTEGER)) >= ? GROUP BY label) GROUP BY label ORDER BY cnt DESC LIMIT ?;\0"
+    let mut sql: *const ::core::ffi::c_char = b"SELECT label, SUM(cnt) AS cnt FROM (SELECT label, COUNT(*) AS cnt FROM detections WHERE stream_name = ? AND (source IS NULL OR source != 'external_motion') AND timestamp >= ? AND timestamp <= ? GROUP BY label UNION ALL SELECT label, COUNT(*) AS cnt FROM detections WHERE stream_name = ? AND source = 'external_motion' AND timestamp <= ? AND COALESCE(event_end_time, CAST(strftime('%s','now') AS INTEGER)) >= ? GROUP BY label) GROUP BY label ORDER BY cnt DESC LIMIT ?;\0"
         .as_ptr() as *const ::core::ffi::c_char;
     rc = sqlite3_prepare_v2(
         db,
@@ -2028,7 +2254,7 @@ unsafe extern "C" fn detection_summaries_for_scope(
         }
         safe_strcat(
             &raw mut sql as *mut ::core::ffi::c_char,
-            b"), label_counts AS (SELECT q.recording_id, d.label, COUNT(*) AS cnt FROM requested q CROSS JOIN detections d ON d.recording_id = q.recording_id \0"
+            b"), label_counts AS (SELECT q.recording_id, d.label, COUNT(*) AS cnt FROM requested q CROSS JOIN detections d ON d.recording_id = q.recording_id AND d.timestamp >= q.start_time AND d.timestamp <= q.end_time \0"
                 .as_ptr() as *const ::core::ffi::c_char,
             ::core::mem::size_of::<[::core::ffi::c_char; 8192]>(),
         );
@@ -2039,10 +2265,16 @@ unsafe extern "C" fn detection_summaries_for_scope(
                     .as_ptr() as *const ::core::ffi::c_char,
                 ::core::mem::size_of::<[::core::ffi::c_char; 8192]>(),
             );
+        } else {
+            safe_strcat(
+                &raw mut sql as *mut ::core::ffi::c_char,
+                b"AND d.stream_name = q.stream_name \0".as_ptr() as *const ::core::ffi::c_char,
+                ::core::mem::size_of::<[::core::ffi::c_char; 8192]>(),
+            );
         }
         safe_strcat(
             &raw mut sql as *mut ::core::ffi::c_char,
-            b"WHERE d.source != 'external_motion' GROUP BY q.recording_id, d.label UNION ALL SELECT q.recording_id, d.label, COUNT(*) AS cnt FROM requested q CROSS JOIN detections d ON \0"
+            b"WHERE (d.source IS NULL OR d.source != 'external_motion') GROUP BY q.recording_id, d.label UNION ALL SELECT q.recording_id, d.label, COUNT(*) AS cnt FROM requested q CROSS JOIN detections d ON \0"
                 .as_ptr() as *const ::core::ffi::c_char,
             ::core::mem::size_of::<[::core::ffi::c_char; 8192]>(),
         );
@@ -2058,7 +2290,7 @@ unsafe extern "C" fn detection_summaries_for_scope(
         );
         safe_strcat(
             &raw mut sql as *mut ::core::ffi::c_char,
-            b" AND d.timestamp >= q.start_time AND d.timestamp <= q.end_time WHERE (d.recording_id IS NULL OR d.recording_id != q.recording_id) AND d.source != 'external_motion' GROUP BY q.recording_id, d.label \0"
+            b" AND d.timestamp >= q.start_time AND d.timestamp <= q.end_time WHERE (d.recording_id IS NULL OR d.recording_id != q.recording_id) AND (d.source IS NULL OR d.source != 'external_motion') GROUP BY q.recording_id, d.label \0"
                 .as_ptr() as *const ::core::ffi::c_char,
             ::core::mem::size_of::<[::core::ffi::c_char; 8192]>(),
         );
@@ -2138,6 +2370,11 @@ unsafe extern "C" fn detection_summaries_for_scope(
         while i_0 < batch_count {
             let mut recording: *const recording_metadata_t =
                 recordings.offset((batch_start + i_0) as isize);
+            let mut effective_end_time: time_t = if (*recording).end_time > 0 as time_t {
+                (*recording).end_time
+            } else {
+                time(::core::ptr::null_mut::<time_t>())
+            };
             let c2rust_fresh0 = param_index;
             param_index += 1;
             sqlite3_bind_int64(stmt, c2rust_fresh0, (*recording).id as sqlite3_int64);
@@ -2159,7 +2396,7 @@ unsafe extern "C" fn detection_summaries_for_scope(
             );
             let c2rust_fresh3 = param_index;
             param_index += 1;
-            sqlite3_bind_int64(stmt, c2rust_fresh3, (*recording).end_time as sqlite3_int64);
+            sqlite3_bind_int64(stmt, c2rust_fresh3, effective_end_time as sqlite3_int64);
             let c2rust_fresh4 = param_index;
             param_index += 1;
             sqlite3_bind_text(
@@ -2246,8 +2483,62 @@ pub unsafe extern "C" fn get_recording_detection_summaries(
         );
         return -1 as ::core::ffi::c_int;
     }
+    if sqlite3_exec(
+        db,
+        b"BEGIN;\0".as_ptr() as *const ::core::ffi::c_char,
+        None,
+        NULL,
+        ::core::ptr::null_mut::<*mut ::core::ffi::c_char>(),
+    ) != SQLITE_OK
+    {
+        _log_message_ctx(
+            log_level_t::LOG_LEVEL_ERROR,
+            LOG_COMPONENT,
+            _log_stream_name,
+            b"Failed to begin read transaction for recording detection summaries: %s\0".as_ptr()
+                as *const ::core::ffi::c_char,
+            sqlite3_errmsg(db),
+        );
+        db_close_readonly_connection(db);
+        return -1 as ::core::ffi::c_int;
+    }
     let mut result: ::core::ffi::c_int =
         get_recording_detection_summaries_on_connection(db, recordings, count, summaries);
+    if result == 0 as ::core::ffi::c_int {
+        if sqlite3_exec(
+            db,
+            b"COMMIT;\0".as_ptr() as *const ::core::ffi::c_char,
+            None,
+            NULL,
+            ::core::ptr::null_mut::<*mut ::core::ffi::c_char>(),
+        ) != SQLITE_OK
+        {
+            _log_message_ctx(
+                log_level_t::LOG_LEVEL_ERROR,
+                LOG_COMPONENT,
+                _log_stream_name,
+                b"Failed to commit read transaction for recording detection summaries: %s\0"
+                    .as_ptr() as *const ::core::ffi::c_char,
+                sqlite3_errmsg(db),
+            );
+            sqlite3_exec(
+                db,
+                b"ROLLBACK;\0".as_ptr() as *const ::core::ffi::c_char,
+                None,
+                NULL,
+                ::core::ptr::null_mut::<*mut ::core::ffi::c_char>(),
+            );
+            result = -1 as ::core::ffi::c_int;
+        }
+    } else {
+        sqlite3_exec(
+            db,
+            b"ROLLBACK;\0".as_ptr() as *const ::core::ffi::c_char,
+            None,
+            NULL,
+            ::core::ptr::null_mut::<*mut ::core::ffi::c_char>(),
+        );
+    }
     db_close_readonly_connection(db);
     return result;
 }
@@ -2270,10 +2561,64 @@ pub unsafe extern "C" fn get_recording_detection_summaries_for_cameras(
         );
         return -1 as ::core::ffi::c_int;
     }
+    if sqlite3_exec(
+        db,
+        b"BEGIN;\0".as_ptr() as *const ::core::ffi::c_char,
+        None,
+        NULL,
+        ::core::ptr::null_mut::<*mut ::core::ffi::c_char>(),
+    ) != SQLITE_OK
+    {
+        _log_message_ctx(
+            log_level_t::LOG_LEVEL_ERROR,
+            LOG_COMPONENT,
+            _log_stream_name,
+            b"Failed to begin read transaction for camera detection summaries: %s\0".as_ptr()
+                as *const ::core::ffi::c_char,
+            sqlite3_errmsg(db),
+        );
+        db_close_readonly_connection(db);
+        return -1 as ::core::ffi::c_int;
+    }
     let mut result: ::core::ffi::c_int =
         get_recording_detection_summaries_for_cameras_on_connection(
             db, recordings, count, summaries,
         );
+    if result == 0 as ::core::ffi::c_int {
+        if sqlite3_exec(
+            db,
+            b"COMMIT;\0".as_ptr() as *const ::core::ffi::c_char,
+            None,
+            NULL,
+            ::core::ptr::null_mut::<*mut ::core::ffi::c_char>(),
+        ) != SQLITE_OK
+        {
+            _log_message_ctx(
+                log_level_t::LOG_LEVEL_ERROR,
+                LOG_COMPONENT,
+                _log_stream_name,
+                b"Failed to commit read transaction for camera detection summaries: %s\0".as_ptr()
+                    as *const ::core::ffi::c_char,
+                sqlite3_errmsg(db),
+            );
+            sqlite3_exec(
+                db,
+                b"ROLLBACK;\0".as_ptr() as *const ::core::ffi::c_char,
+                None,
+                NULL,
+                ::core::ptr::null_mut::<*mut ::core::ffi::c_char>(),
+            );
+            result = -1 as ::core::ffi::c_int;
+        }
+    } else {
+        sqlite3_exec(
+            db,
+            b"ROLLBACK;\0".as_ptr() as *const ::core::ffi::c_char,
+            None,
+            NULL,
+            ::core::ptr::null_mut::<*mut ::core::ffi::c_char>(),
+        );
+    }
     db_close_readonly_connection(db);
     return result;
 }
@@ -2489,8 +2834,8 @@ pub unsafe extern "C" fn get_unique_detection_labels_for_streams_on_connection(
         {
             free(cursor as *mut ::core::ffi::c_void);
             cursor = ::core::ptr::null_mut::<::core::ffi::c_char>();
-            let mut step: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
-            while step < max_labels {
+            let mut stream_added: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
+            while stream_added < max_labels {
                 sqlite3_reset(stmt);
                 sqlite3_clear_bindings(stmt);
                 sqlite3_bind_text(
@@ -2551,8 +2896,20 @@ pub unsafe extern "C" fn get_unique_detection_labels_for_streams_on_connection(
                     } else {
                         free(cursor as *mut ::core::ffi::c_void);
                         cursor = next;
+                        if count == max_labels
+                            && strcmp(
+                                label,
+                                &raw mut *labels.offset((count - 1 as ::core::ffi::c_int) as isize)
+                                    as *mut ::core::ffi::c_char,
+                            ) >= 0 as ::core::ffi::c_int
+                        {
+                            break;
+                        }
+                        let mut prev_count: ::core::ffi::c_int = count;
                         count = merge_unique_label(labels, count, max_labels, label);
-                        step += 1;
+                        if count > prev_count {
+                            stream_added += 1;
+                        }
                     }
                 }
             }
@@ -2648,8 +3005,7 @@ pub unsafe extern "C" fn get_unique_detection_labels_for_cameras_on_connection(
             {
                 let mut cursor: *mut ::core::ffi::c_char =
                     ::core::ptr::null_mut::<::core::ffi::c_char>();
-                let mut step: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
-                while step < max_labels {
+                loop {
                     sqlite3_reset(stmt);
                     sqlite3_clear_bindings(stmt);
                     sqlite3_bind_text(
@@ -2696,8 +3052,16 @@ pub unsafe extern "C" fn get_unique_detection_labels_for_cameras_on_connection(
                     }
                     free(cursor as *mut ::core::ffi::c_void);
                     cursor = next;
+                    if count == max_labels
+                        && strcmp(
+                            label,
+                            &raw mut *labels.offset((count - 1 as ::core::ffi::c_int) as isize)
+                                as *mut ::core::ffi::c_char,
+                        ) >= 0 as ::core::ffi::c_int
+                    {
+                        break;
+                    }
                     count = merge_unique_label(labels, count, max_labels, label);
-                    step += 1;
                 }
                 free(cursor as *mut ::core::ffi::c_void);
             }
@@ -2766,7 +3130,7 @@ pub unsafe extern "C" fn update_detections_recording_id(
         return -1 as ::core::ffi::c_int;
     }
     pthread_mutex_lock(db_mutex);
-    let mut sql: *const ::core::ffi::c_char = b"UPDATE detections SET recording_id = ?, camera_uuid = COALESCE((SELECT camera_uuid FROM recordings WHERE id = ?), camera_uuid) WHERE stream_name = ? AND timestamp >= ? AND (recording_id IS NULL OR recording_id = 0);\0"
+    let mut sql: *const ::core::ffi::c_char = b"UPDATE detections SET recording_id = ?, camera_uuid = CASE   WHEN camera_uuid IS NULL OR camera_uuid = '' THEN     COALESCE((SELECT camera_uuid FROM recordings WHERE id = ?), camera_uuid)   ELSE camera_uuid END WHERE stream_name = ? AND timestamp >= ? AND (recording_id IS NULL OR recording_id = 0) AND (camera_uuid IS NULL OR camera_uuid = '' OR      camera_uuid = (SELECT camera_uuid FROM recordings WHERE id = ?));\0"
         .as_ptr() as *const ::core::ffi::c_char;
     rc = sqlite3_prepare_v2(
         db,
@@ -2797,6 +3161,7 @@ pub unsafe extern "C" fn update_detections_recording_id(
         SQLITE_STATIC,
     );
     sqlite3_bind_int64(stmt, 4 as ::core::ffi::c_int, since_time as sqlite3_int64);
+    sqlite3_bind_int64(stmt, 5 as ::core::ffi::c_int, recording_id as sqlite3_int64);
     rc = sqlite3_step(stmt);
     if rc != SQLITE_DONE {
         _log_message_ctx(

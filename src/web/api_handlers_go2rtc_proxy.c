@@ -7,10 +7,10 @@
 
 /**
  * @file api_handlers_go2rtc_proxy.c
- * @brief Streaming reverse proxy handler for forwarding requests to go2rtc
+ * @brief Buffered reverse proxy handler for forwarding requests to go2rtc
  *
  * Proxies HLS, snapshots and WebRTC signaling to the local go2rtc instance with:
- * - Streaming pass-through (no buffering)
+ * - Buffered upstream forwarding (response body accumulated before return)
  * - Concurrency limiting (semaphore-based)
  * - Scoped to explicitly authorized endpoints only
  */
@@ -52,6 +52,7 @@ static pthread_once_t g_proxy_init_once = PTHREAD_ONCE_INIT;
     ((MAX_STREAMS * 2 < 64) ? 64 : ((MAX_STREAMS * 2 > 1024) ? 1024 : MAX_STREAMS * 2))
 #define HLS_SESSION_AUTH_TTL_SECONDS 30
 #define HLS_SESSION_ID_MAX 128
+#define GO2RTC_PROXY_MAX_BUFFERED_RESPONSE (16 * 1024 * 1024)
 
 typedef struct {
     bool occupied;
@@ -69,9 +70,11 @@ static pthread_mutex_t g_hls_sessions_mutex = PTHREAD_MUTEX_INITIALIZER;
 typedef struct {
     char *buffer;
     size_t buffer_size;
+    size_t buffer_capacity;
     char content_type[256];
     long http_code;
     bool media_policy_ack;
+    bool header_block_is_informational;
     bool error_occurred;
 } streaming_proxy_ctx_t;
 
@@ -102,18 +105,54 @@ static void init_proxy_semaphore(void) {
  * @brief Simple buffered write callback
  */
 static size_t buffered_write_cb(void *contents, size_t size, size_t nmemb, void *userp) {
+    if (size != 0 && nmemb > (SIZE_MAX / size)) {
+        log_error("go2rtc proxy: Response chunk size overflow");
+        ((streaming_proxy_ctx_t *)userp)->error_occurred = true;
+        return 0;
+    }
+
     size_t total = size * nmemb;
     streaming_proxy_ctx_t *ctx = (streaming_proxy_ctx_t *)userp;
 
-    // Reallocate buffer to fit new data
-    char *new_buf = realloc(ctx->buffer, ctx->buffer_size + total);
-    if (!new_buf) {
-        log_error("go2rtc proxy: Failed to allocate buffer");
+    if (total == 0) {
+        return 0;
+    }
+
+    if (ctx->buffer_size > (SIZE_MAX - total)) {
+        log_error("go2rtc proxy: Buffered response size overflow");
         ctx->error_occurred = true;
         return 0;
     }
 
-    ctx->buffer = new_buf;
+    size_t required = ctx->buffer_size + total;
+    if (required > GO2RTC_PROXY_MAX_BUFFERED_RESPONSE) {
+        log_error("go2rtc proxy: Buffered response exceeds limit (%u bytes)",
+                  (unsigned)GO2RTC_PROXY_MAX_BUFFERED_RESPONSE);
+        ctx->error_occurred = true;
+        return 0;
+    }
+
+    if (required > ctx->buffer_capacity) {
+        size_t new_capacity = (ctx->buffer_capacity == 0) ? 4096 : ctx->buffer_capacity;
+        while (new_capacity < required) {
+            if (new_capacity > (GO2RTC_PROXY_MAX_BUFFERED_RESPONSE / 2)) {
+                new_capacity = GO2RTC_PROXY_MAX_BUFFERED_RESPONSE;
+                break;
+            }
+            new_capacity *= 2;
+        }
+
+        char *new_buf = realloc(ctx->buffer, new_capacity);
+        if (!new_buf) {
+            log_error("go2rtc proxy: Failed to allocate buffer");
+            ctx->error_occurred = true;
+            return 0;
+        }
+
+        ctx->buffer = new_buf;
+        ctx->buffer_capacity = new_capacity;
+    }
+
     memcpy(ctx->buffer + ctx->buffer_size, contents, total);
     ctx->buffer_size += total;
 
@@ -127,15 +166,42 @@ static size_t buffered_header_cb(char *buffer, size_t size, size_t nitems, void 
     size_t total = size * nitems;
     streaming_proxy_ctx_t *ctx = (streaming_proxy_ctx_t *)userp;
 
-    if (total == sizeof("X-LightNVR-Media-Policy: 1\r\n") - 1 &&
-        strncasecmp(buffer, "X-LightNVR-Media-Policy: 1\r\n", total) == 0) ctx->media_policy_ack = true;
+    if (total >= 12 && strncasecmp(buffer, "HTTP/", 5) == 0) {
+        const char *space = memchr(buffer, ' ', total);
+        int code = 0;
+        if (space && (size_t)(buffer + total - space) >= 4 &&
+            space[1] >= '0' && space[1] <= '9' &&
+            space[2] >= '0' && space[2] <= '9' &&
+            space[3] >= '0' && space[3] <= '9')
+            code = (space[1] - '0') * 100 + (space[2] - '0') * 10 + space[3] - '0';
+        ctx->header_block_is_informational = code >= 100 && code < 200;
+        ctx->media_policy_ack = false;
+        ctx->content_type[0] = '\0';
+        return total;
+    }
+
+    if (!ctx->header_block_is_informational) {
+        static const char k_media_policy_header[] = "X-LightNVR-Media-Policy";
+        const size_t header_name_len = sizeof(k_media_policy_header) - 1;
+        if (total > header_name_len + 1 &&
+            strncasecmp(buffer, k_media_policy_header, header_name_len) == 0 &&
+            buffer[header_name_len] == ':') {
+            const char *val = buffer + header_name_len + 1;
+            const char *end = buffer + total;
+            while (val < end && (*val == ' ' || *val == '\t')) val++;
+            while (end > val && (end[-1] == '\r' || end[-1] == '\n' || end[-1] == ' ' || end[-1] == '\t')) end--;
+            ctx->media_policy_ack = ((size_t)(end - val) == 1 && val[0] == '1');
+        }
+    }
     // Parse Content-Type header
-    if (total > 14 && strncasecmp(buffer, "Content-Type:", 13) == 0) {
+    if (!ctx->header_block_is_informational &&
+        total > 14 && strncasecmp(buffer, "Content-Type:", 13) == 0) {
         const char *val = buffer + 13;
-        while (*val == ' ' || *val == '\t') val++;
-        size_t len = total - (val - buffer);
-        // Trim trailing \r\n
-        while (len > 0 && (val[len - 1] == '\r' || val[len - 1] == '\n')) len--;
+        const char *end = buffer + total;
+        while (val < end && (*val == ' ' || *val == '\t')) val++;
+        size_t len = (size_t)(end - val);
+        while (len > 0 && (val[len - 1] == '\r' || val[len - 1] == '\n' ||
+                           val[len - 1] == ' ' || val[len - 1] == '\t')) len--;
         if (len >= sizeof(ctx->content_type)) len = sizeof(ctx->content_type) - 1;
         memcpy(ctx->content_type, val, len);
         ctx->content_type[len] = '\0';
@@ -246,8 +312,10 @@ static bool parse_proxy_query(const http_request_t *req, proxy_query_t *parsed) 
     for (const char *p = req->query_string; *p;) {
         const char *end = strchr(p, '&');
         if (!end) end = p + strlen(p);
+        if (end == p) return false; // Reject empty query components (e.g. "a=1&&b=2")
         const char *eq = memchr(p, '=', (size_t)(end - p));
         const char *key_end = eq ? eq : end;
+        if (key_end == p) return false; // Reject empty keys (e.g. "=value")
         int key = -1;
         for (size_t i = 0; i < sizeof(keys) / sizeof(keys[0]); i++) {
             if (strlen(keys[i]) == (size_t)(key_end - p) &&
@@ -349,6 +417,19 @@ static struct {
 } media_leases[MEDIA_LEASE_CAPACITY];
 static pthread_mutex_t media_lease_mutex = PTHREAD_MUTEX_INITIALIZER;
 
+static void go2rtc_media_policy_release_lease(const char *token) {
+    if (!token || !token[0]) return;
+    pthread_mutex_lock(&media_lease_mutex);
+    for (int i = 0; i < MEDIA_LEASE_CAPACITY; i++) {
+        if (!media_leases[i].request || strcmp(media_leases[i].token, token)) continue;
+        memset(media_leases[i].request, 0, sizeof(*media_leases[i].request));
+        free(media_leases[i].request);
+        memset(&media_leases[i], 0, sizeof(media_leases[i]));
+        break;
+    }
+    pthread_mutex_unlock(&media_lease_mutex);
+}
+
 static int lease_camera(const char *source, fleet_camera_t *camera) {
     int result = db_fleet_camera_find_by_name_readonly(source, camera);
     size_t length = strlen(source);
@@ -359,6 +440,17 @@ static int lease_camera(const char *source, fleet_camera_t *camera) {
         result = db_fleet_camera_find_by_name_readonly(parent, camera);
     }
     return result;
+}
+
+static void go2rtc_proxy_cleanup_expired_media_leases_locked(time_t now) {
+    for (int i = 0; i < MEDIA_LEASE_CAPACITY; ++i) {
+        if (media_leases[i].request &&
+            now - media_leases[i].touched > MEDIA_LEASE_IDLE_SECONDS) {
+            memset(media_leases[i].request, 0, sizeof(*media_leases[i].request));
+            free(media_leases[i].request);
+            memset(&media_leases[i], 0, sizeof(media_leases[i]));
+        }
+    }
 }
 
 bool go2rtc_proxy_create_media_lease(const http_request_t *req,
@@ -403,13 +495,9 @@ bool go2rtc_proxy_create_media_lease(const http_request_t *req,
     }
     time_t now = time(NULL);
     pthread_mutex_lock(&media_lease_mutex);
+    go2rtc_proxy_cleanup_expired_media_leases_locked(now);
     int slot = -1;
     for (int i = 0; i < MEDIA_LEASE_CAPACITY; ++i) {
-        if (media_leases[i].request && now - media_leases[i].touched > MEDIA_LEASE_IDLE_SECONDS) {
-            memset(media_leases[i].request, 0, sizeof(*saved));
-            free(media_leases[i].request);
-            memset(&media_leases[i], 0, sizeof(media_leases[i]));
-        }
         if (!media_leases[i].request && slot < 0) slot = i;
     }
     if (slot >= 0) {
@@ -472,8 +560,8 @@ void handle_internal_media_lease(const http_request_t *req, http_response_t *res
         /* Reauthenticate once per renewal, bypassing the segment cache. No
          * repeated allowed audit rows or repeated Basic password hashing for
          * each media direction; initial signaling already audits live access. */
-        user_t principal;
-        authorization_evaluation_t evaluation;
+        user_t principal = {0};
+        authorization_evaluation_t evaluation = {0};
         if (httpd_check_action_access(saved, &principal) && principal.id == principal_id &&
             strcmp(principal.authentication_method, authentication_method) == 0) {
             view = authorization_evaluate(&principal, AUTHZ_LIVE_VIEW, &camera, &evaluation) == 0 &&
@@ -562,6 +650,16 @@ bool go2rtc_proxy_authorize_request(const http_request_t *req,
     }
     const char *allowed_method =
         endpoint == GO2RTC_PROXY_RELOAD || endpoint == GO2RTC_PROXY_WEBRTC ? "POST" : "GET";
+    if (strcmp(req->method_str, "OPTIONS") == 0) {
+        char allow_value[32];
+        snprintf(allow_value, sizeof(allow_value), "%s, OPTIONS", allowed_method);
+        res->status_code = 204;
+        http_response_add_header(res, "Allow", allow_value);
+        http_response_add_header(res, "Access-Control-Allow-Origin", "*");
+        http_response_add_header(res, "Access-Control-Allow-Methods", allow_value);
+        http_response_add_header(res, "Access-Control-Allow-Headers", "Authorization, Content-Type");
+        return false;
+    }
     if (strcmp(req->method_str, allowed_method) != 0) {
         http_response_set_json_error(res, 405, "Method not allowed");
         http_response_add_header(res, "Allow", allowed_method);
@@ -707,15 +805,6 @@ void handle_go2rtc_proxy(const http_request_t *req, http_response_t *res) {
 
     log_debug("go2rtc proxy: %s %s -> %s", req->method_str, req->path, url);
 
-    // Get connection handle (libuv-specific)
-    libuv_connection_t *conn = (libuv_connection_t *)req->user_data;
-    if (!conn) {
-        log_error("go2rtc proxy: No connection handle available");
-        sem_post(g_proxy_semaphore);
-        http_response_set_json_error(res, 500, "Internal server error");
-        return;
-    }
-
     // Set up buffered context
     streaming_proxy_ctx_t ctx = {
         .buffer = NULL,
@@ -729,6 +818,7 @@ void handle_go2rtc_proxy(const http_request_t *req, http_response_t *res) {
     CURL *curl = curl_easy_init();
     if (!curl) {
         log_error("go2rtc proxy: curl_easy_init failed");
+        go2rtc_media_policy_release_lease(media_lease);
         sem_post(g_proxy_semaphore);
         http_response_set_json_error(res, 502, "Proxy error: failed to initialize HTTP client");
         return;
@@ -741,6 +831,8 @@ void handle_go2rtc_proxy(const http_request_t *req, http_response_t *res) {
     // was never authorized. Disabling redirect following below is what
     // actually closes it.
     curl_easy_setopt(curl, CURLOPT_URL, url);
+    // Loopback-only upstream: never inherit environment-configured proxies.
+    curl_easy_setopt(curl, CURLOPT_PROXY, "");
     curl_easy_setopt(curl, CURLOPT_PATH_AS_IS, 1L);
     curl_easy_setopt(curl, CURLOPT_WRITEFUNCTION, buffered_write_cb);
     curl_easy_setopt(curl, CURLOPT_WRITEDATA, &ctx);
@@ -756,32 +848,40 @@ void handle_go2rtc_proxy(const http_request_t *req, http_response_t *res) {
     // Set method and body
     struct curl_slist *headers = NULL;
     if (media_lease[0]) {
+        struct curl_slist *tmp = NULL;
         char header[80];
         snprintf(header, sizeof(header), "X-LightNVR-Media-Lease: %s", media_lease);
-        headers = curl_slist_append(headers, header);
-        headers = curl_slist_append(headers, httpd_secure_cookies() ? "X-LightNVR-Media-TLS: 1" : "X-LightNVR-Media-TLS: 0");
+        tmp = curl_slist_append(headers, header);
+        if (!tmp) {
+            goto header_allocation_failed;
+        }
+        headers = tmp;
+
+        tmp = curl_slist_append(headers, httpd_secure_cookies() ? "X-LightNVR-Media-TLS: 1" : "X-LightNVR-Media-TLS: 0");
+        if (!tmp) {
+            goto header_allocation_failed;
+        }
+        headers = tmp;
     }
     if (strcmp(req->method_str, "POST") == 0) {
         curl_easy_setopt(curl, CURLOPT_POST, 1L);
         if (req->body && req->body_len > 0) {
             curl_easy_setopt(curl, CURLOPT_POSTFIELDS, req->body);
             curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, (long)req->body_len);
+        } else {
+            // Explicit empty body for bodyless POSTs; avoid libcurl default input source.
+            curl_easy_setopt(curl, CURLOPT_POSTFIELDS, "");
+            curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, 0L);
         }
-    } else if (strcmp(req->method_str, "PUT") == 0) {
-        curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, "PUT");
-        if (req->body && req->body_len > 0) {
-            curl_easy_setopt(curl, CURLOPT_POSTFIELDS, req->body);
-            curl_easy_setopt(curl, CURLOPT_POSTFIELDSIZE, (long)req->body_len);
-        }
-    } else if (strcmp(req->method_str, "DELETE") == 0) {
-        curl_easy_setopt(curl, CURLOPT_CUSTOMREQUEST, "DELETE");
     }
 
     // Forward Content-Type header if present
     if (req->content_type[0] != '\0') {
         char ct_header[256];
         snprintf(ct_header, sizeof(ct_header), "Content-Type: %s", req->content_type);
-        headers = curl_slist_append(headers, ct_header);
+        struct curl_slist *tmp = curl_slist_append(headers, ct_header);
+        if (!tmp) goto header_allocation_failed;
+        headers = tmp;
     }
     if (headers) {
         curl_easy_setopt(curl, CURLOPT_HTTPHEADER, headers);
@@ -805,16 +905,34 @@ void handle_go2rtc_proxy(const http_request_t *req, http_response_t *res) {
         else
             log_warn("go2rtc proxy: response buffering failed");
         if (ctx.buffer) free(ctx.buffer);
-        http_response_set_json_error(res, 502, "Proxy error: go2rtc is not responding");
+        if (media_lease[0])
+            go2rtc_media_policy_release_lease(media_lease);
+        if (ctx.error_occurred)
+            http_response_set_json_error(res, 502, "Proxy error: unable to complete upstream response");
+        else
+            http_response_set_json_error(res, 502, "Proxy error: go2rtc is not responding");
         return;
     }
     if (media_lease[0] && ctx.http_code >= 200 &&
         ctx.http_code < 300 && !ctx.media_policy_ack) {
         log_warn("%s (HTTP %ld)", GO2RTC_MEDIA_POLICY_ERROR, ctx.http_code);
         if (ctx.buffer) free(ctx.buffer);
+        go2rtc_media_policy_release_lease(media_lease);
         http_response_set_json_error(res, 502, GO2RTC_MEDIA_POLICY_ERROR);
         return;
     }
+    if (ctx.http_code >= 300 && ctx.http_code < 400) {
+        free(ctx.buffer);
+        if (media_lease[0])
+            go2rtc_media_policy_release_lease(media_lease);
+        http_response_set_json_error(res, 502,
+            "Proxy error: upstream redirect is not supported");
+        return;
+    }
+
+    // Upstream unsuccessful responses must not retain media lease slots.
+    if (media_lease[0] && (ctx.http_code < 200 || ctx.http_code >= 300))
+        go2rtc_media_policy_release_lease(media_lease);
 
     // Set response
     res->status_code = (int)ctx.http_code;
@@ -822,9 +940,14 @@ void handle_go2rtc_proxy(const http_request_t *req, http_response_t *res) {
         safe_strcpy(res->content_type, ctx.content_type, sizeof(res->content_type), 0);
     }
 
+    // Prevent authenticated media from being cached/replayed after authorization changes
+    http_response_add_header(res, "Cache-Control", "private, no-store");
+    http_response_add_header(res, "Pragma", "no-cache");
+    http_response_add_header(res, "Expires", "0");
+
     // Add CORS headers
     http_response_add_header(res, "Access-Control-Allow-Origin", "*");
-    http_response_add_header(res, "Access-Control-Allow-Methods", "GET, POST, PUT, DELETE, OPTIONS");
+    http_response_add_header(res, "Access-Control-Allow-Methods", "GET, POST, OPTIONS");
     http_response_add_header(res, "Access-Control-Allow-Headers", "Content-Type, Authorization");
 
     // Set body (transfer ownership)
@@ -838,4 +961,12 @@ void handle_go2rtc_proxy(const http_request_t *req, http_response_t *res) {
     log_debug("go2rtc proxy: %s %s -> %ld (%zu bytes, type: %s)",
               req->method_str, req->path, ctx.http_code, ctx.buffer_size,
               ctx.content_type[0] ? ctx.content_type : "unknown");
+    return;
+
+header_allocation_failed:
+    curl_slist_free_all(headers);
+    curl_easy_cleanup(curl);
+    go2rtc_media_policy_release_lease(media_lease);
+    sem_post(g_proxy_semaphore);
+    http_response_set_json_error(res, 503, "Proxy error: failed to build upstream headers");
 }

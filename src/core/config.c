@@ -5,6 +5,7 @@
  * This file is part of LightNVR <https://github.com/opensensor/lightNVR>.
  */
 
+#define _GNU_SOURCE
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -21,6 +22,7 @@
 #include <syslog.h>
 #include <pthread.h>
 #include <stdatomic.h>
+#include <math.h>
 
 #include "ini.h"
 #include "core/config.h"
@@ -32,8 +34,57 @@
 // Global configuration variable
 config_t g_config;
 
+// Serialize full load operations (including loaded-path snapshot/rollback).
+static pthread_mutex_t config_load_mutex = PTHREAD_MUTEX_INITIALIZER;
+// Serialize stream save operations from snapshot acquisition through commit.
+static pthread_mutex_t stream_save_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+static bool contains_unsupported_ini_credential_chars(const char *value,
+                                                       size_t capacity) {
+    if (!value || capacity == 0) return true;
+
+    size_t len = strnlen(value, capacity);
+    if (len == capacity) return true;
+    if (len > 0) {
+        if (isspace((unsigned char)value[0]) ||
+            isspace((unsigned char)value[len - 1])) {
+            return true;
+        }
+    }
+
+    for (const unsigned char *p = (const unsigned char *)value;
+         p < (const unsigned char *)value + len; ++p) {
+        if (*p == '\n' || *p == '\r' || *p == ';' || *p == '#') {
+            return true;
+        }
+    }
+
+    return false;
+}
+
+static unsigned long stream_name_hash(const char *name) {
+    const unsigned char *s = (const unsigned char *)name;
+    unsigned long h = 5381UL;
+    while (*s) h = ((h << 5) + h) + *s++;
+    return h;
+}
+
+static int stream_name_index_slot(const stream_config_t *streams,
+                                  const int *name_index_slots,
+                                  int name_index_size,
+                                  const char *name) {
+    int slot = (int)(stream_name_hash(name) & (unsigned long)(name_index_size - 1));
+    while (name_index_slots[slot] != -1) {
+        int idx = name_index_slots[slot];
+        if (strcmp(streams[idx].name, name) == 0) break;
+        slot = (slot + 1) & (name_index_size - 1);
+    }
+    return slot;
+}
+
 // Also protects whole-config copies from racing with live option updates.
 static pthread_mutex_t mp4_faststart_mutex = PTHREAD_MUTEX_INITIALIZER;
+static pthread_mutex_t config_in_place_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 bool config_get_mp4_faststart(const config_t *config) {
     pthread_mutex_lock(&mp4_faststart_mutex);
@@ -48,12 +99,38 @@ void config_set_mp4_faststart(config_t *config, bool enabled) {
     pthread_mutex_unlock(&mp4_faststart_mutex);
 }
 
-void config_copy(config_t *destination, const config_t *source) {
+bool config_copy(config_t *destination, const config_t *source) {
+    if (!destination || !source) return false;
+    if (destination == source) return true;
     pthread_mutex_lock(&mp4_faststart_mutex);
-    if (destination != source) {
-        memcpy(destination, source, sizeof(*destination));
+    stream_config_t *copy = NULL;
+    if (source->streams) {
+        if (source->max_streams <= 0 || source->max_streams > MAX_STREAMS ||
+            (size_t)source->max_streams > SIZE_MAX / sizeof(*copy)) {
+            log_error("config_copy: invalid stream capacity %d", source->max_streams);
+            pthread_mutex_unlock(&mp4_faststart_mutex);
+            return false;
+        }
+        size_t bytes = (size_t)source->max_streams * sizeof(*copy);
+        if (destination->streams && destination->streams != source->streams &&
+            destination->max_streams == source->max_streams) {
+            copy = destination->streams;
+        } else {
+            copy = malloc(bytes);
+            if (!copy) {
+                log_error("config_copy: could not allocate %zu stream bytes", bytes);
+                pthread_mutex_unlock(&mp4_faststart_mutex);
+                return false;
+            }
+        }
+        memcpy(copy, source->streams, bytes);
     }
+    stream_config_t *old_streams = destination->streams;
+    memcpy(destination, source, sizeof(*destination));
+    destination->streams = copy;
+    if (old_streams != copy && old_streams != source->streams) free(old_streams);
     pthread_mutex_unlock(&mp4_faststart_mutex);
+    return true;
 }
 
 bool playback_transport_is_valid(const char *value) {
@@ -186,11 +263,11 @@ static const env_config_mapping_t env_config_mappings[] = {
     {"LOG_LEVEL",          CONFIG_TYPE_INT,    CONFIG_OFFSET(log_level),          0,   NULL, 2, false},
 
     // Storage settings
-    {"STORAGE_PATH",       CONFIG_TYPE_STRING, CONFIG_OFFSET(storage_path),       MAX_PATH_LENGTH, "/var/lib/lightnvr/recordings", 0, false},
+    {"STORAGE_PATH",       CONFIG_TYPE_STRING, CONFIG_OFFSET(storage_path),       MAX_PATH_LENGTH, "/var/lib/lightnvr/data/recordings", 0, false},
     {"RETENTION_DAYS",     CONFIG_TYPE_INT,    CONFIG_OFFSET(retention_days),     0,   NULL, 30, false},
 
     // Database settings
-    {"DB_PATH",            CONFIG_TYPE_STRING, CONFIG_OFFSET(db_path),            MAX_PATH_LENGTH, "/var/lib/lightnvr/lightnvr.db", 0, false},
+    {"DB_PATH",            CONFIG_TYPE_STRING, CONFIG_OFFSET(db_path),            MAX_PATH_LENGTH, "/var/lib/lightnvr/data/database/lightnvr.db", 0, false},
     {"DB_BACKUP_INTERVAL_MINUTES", CONFIG_TYPE_INT, CONFIG_OFFSET(db_backup_interval_minutes), 0, NULL, 0, false},
     {"DB_BACKUP_RETENTION_COUNT",  CONFIG_TYPE_INT, CONFIG_OFFSET(db_backup_retention_count),  0, NULL, 6, false},
     {"DB_POST_BACKUP_SCRIPT",      CONFIG_TYPE_STRING, CONFIG_OFFSET(db_post_backup_script),    MAX_PATH_LENGTH, "", 0, false},
@@ -210,29 +287,23 @@ static bool parse_env_bool(const char *value) {
             strcasecmp(value, "on") == 0);
 }
 
-// Helper function to check if a string field has the default value
-static bool is_string_default(const char *current, const char *default_val) {
-    if (!default_val || default_val[0] == '\0') {
-        // Default is empty string - check if current is also empty
-        return !current || current[0] == '\0';
-    }
-    // Check if current value matches the default
-    return current && strcmp(current, default_val) == 0;
-}
+#define ENV_MAPPING_COUNT (sizeof(env_config_mappings) / sizeof(env_config_mappings[0]) - 1)
 
 /**
  * Apply environment variable overrides to configuration
  * This function reads LIGHTNVR_ prefixed environment variables and applies
- * them to config fields that are still at their default values.
+ * them only to config options that are absent from the INI file.
  *
  * The logic ensures that:
- * 1. Values explicitly set in the config file are NOT overridden
- * 2. Values that are still at defaults CAN be overridden by env vars
+ * 1. Values explicitly present in the config file are NOT overridden
+ * 2. Values not present in the config file CAN be overridden by env vars
  * 3. This allows container deployments to inject settings via env vars
  *
  * @param config Pointer to config structure to modify
+ * @param ini_present Per-mapping presence flags indicating whether each
+ *                    option was explicitly present in the INI file
  */
-static void apply_env_overrides(config_t *config) {
+static void apply_env_overrides(config_t *config, const bool ini_present[ENV_MAPPING_COUNT]) {
     if (!config) return;
 
     log_info("Checking for LIGHTNVR_ environment variable overrides");
@@ -253,26 +324,8 @@ static void apply_env_overrides(config_t *config) {
         // Get pointer to the config field
         void *field_ptr = (char *)config + mapping->offset;
 
-        // Check if the current value is still at default (not set by config file)
-        bool is_default = false;
-
-        switch (mapping->type) {
-            case CONFIG_TYPE_BOOL: {
-                const bool *bool_ptr = (const bool *)field_ptr;
-                is_default = (*bool_ptr == mapping->default_bool_value);
-                break;
-            }
-            case CONFIG_TYPE_INT: {
-                const int *int_ptr = (const int *)field_ptr;
-                is_default = (*int_ptr == mapping->default_int_value);
-                break;
-            }
-            case CONFIG_TYPE_STRING: {
-                const char *str_ptr = (const char *)field_ptr;
-                is_default = is_string_default(str_ptr, mapping->default_str_value);
-                break;
-            }
-        }
+        // Apply env override only if option was absent from INI.
+        bool is_default = !ini_present[i];
 
         if (!is_default) {
             log_debug("Config field for %s already set, skipping env override", env_name);
@@ -283,7 +336,12 @@ static void apply_env_overrides(config_t *config) {
         switch (mapping->type) {
             case CONFIG_TYPE_BOOL: {
                 bool *bool_ptr = (bool *)field_ptr;
-                bool new_value = parse_env_bool(env_value);
+                bool new_value;
+                if (!parse_bool_strict(env_value, &new_value)) {
+                    log_warn("Invalid boolean for %s: '%s'; keeping existing value %s",
+                             env_name, env_value, *bool_ptr ? "true" : "false");
+                    break;
+                }
                 *bool_ptr = new_value;
                 log_info("Applied env override: %s=%s (bool: %s)",
                          env_name, env_value, new_value ? "true" : "false");
@@ -296,11 +354,13 @@ static void apply_env_overrides(config_t *config) {
                 errno = 0;
                 long parsed = strtol(env_value, &endptr, 10);
 
-                while (*endptr != '\0' && isspace((unsigned char)*endptr)) { // NOLINT(clang-analyzer-security.ArrayBound)
-                    endptr++;
+                // Preserve endptr from strtol to reliably detect "no conversion"
+                char *parse_end = endptr;
+                while (*parse_end != '\0' && isspace((unsigned char)*parse_end)) { // NOLINT(clang-analyzer-security.ArrayBound)
+                    parse_end++;
                 }
 
-                if (endptr == env_value || *endptr != '\0' ||
+                if (endptr == env_value || *parse_end != '\0' ||
                     errno == ERANGE || parsed < INT_MIN || parsed > INT_MAX) {
                     // Invalid or out-of-range integer: keep existing/default value
                     log_warn("Invalid integer for %s: '%s'; keeping existing value %d",
@@ -309,17 +369,58 @@ static void apply_env_overrides(config_t *config) {
                 }
 
                 new_value = (int)parsed;
+                if (strcmp(mapping->env_name, "WEB_PORT") == 0 &&
+                    (new_value <= 0 || new_value > 65535)) {
+                    log_warn("Invalid web port for %s: '%s'; keeping existing value %d",
+                             env_name, env_value, *int_ptr);
+                    break;
+                }
+                if (strcmp(mapping->env_name, "WEBRTC_CONNECTION_TIMEOUT_MS") == 0 &&
+                    new_value < 1000) {
+                    log_warn("Invalid WebRTC connection timeout for %s: '%s'; "
+                             "minimum is 1000 ms; keeping existing value %d",
+                             env_name, env_value, *int_ptr);
+                    break;
+                }
+                if (strcmp(mapping->env_name, "WEBRTC_ICE_RECOVERY_TIMEOUT_MS") == 0 &&
+                    new_value < 0) {
+                    log_warn("Invalid WebRTC ICE recovery timeout for %s: '%s'; "
+                             "minimum is 0 ms; keeping existing value %d",
+                             env_name, env_value, *int_ptr);
+                    break;
+                }
+                if (strcmp(mapping->env_name, "GO2RTC_WEBRTC_LISTEN_PORT") == 0 &&
+                    (new_value < 0 || new_value > 65535)) {
+                    log_warn("Invalid go2rtc WebRTC listen port for %s: '%s'; "
+                             "must be between 0 and 65535; keeping existing value %d",
+                             env_name, env_value, *int_ptr);
+                    break;
+                }
                 *int_ptr = new_value;
+
                 log_info("Applied env override: %s=%s (int: %d)",
                          env_name, env_value, new_value);
                 break;
             }
             case CONFIG_TYPE_STRING: {
                 char *str_ptr = (char *)field_ptr;
+                bool is_sensitive = (strstr(mapping->env_name, "PASSWORD") != NULL ||
+                                     strstr(mapping->env_name, "SECRET") != NULL ||
+                                     strstr(mapping->env_name, "ICE_SERVERS") != NULL);
+                size_t env_len = strnlen(env_value, mapping->size);
+                if (env_len >= mapping->size) {
+                    if (is_sensitive) {
+                        log_warn("Oversized value for %s rejected: exceeds max length %zu",
+                                 env_name, mapping->size - 1);
+                    } else {
+                        log_warn("Oversized value for %s rejected: '%s' exceeds max length %zu",
+                                 env_name, env_value, mapping->size - 1);
+                    }
+                    break;
+                }
                 safe_strcpy(str_ptr, env_value, mapping->size, 0);
                 // Log with masked value for sensitive fields
-                if (strstr(mapping->env_name, "PASSWORD") != NULL ||
-                    strstr(mapping->env_name, "SECRET") != NULL) {
+                if (is_sensitive) {
                     log_info("Applied env override: %s=*** (string, masked)",
                              env_name);
                 } else {
@@ -332,9 +433,56 @@ static void apply_env_overrides(config_t *config) {
     }
 }
 
+static void init_stream_config_defaults(stream_config_t *stream) {
+    memset(stream, 0, sizeof(*stream));
+    stream->detection_based_recording = false;
+    stream->detection_model[0] = '\0';
+    stream->detection_interval = 10; // Check every 10 seconds
+    stream->detection_threshold = 0.5f; // 50% confidence threshold
+    stream->pre_detection_buffer = 5; // 5 seconds before detection
+    stream->post_detection_buffer = 10; // 10 seconds after detection
+    stream->detection_api_url[0] = '\0'; // Empty = use global config
+    safe_strcpy(stream->detection_object_filter, "none", sizeof(stream->detection_object_filter), 0);
+    stream->streaming_enabled = true; // Enable streaming by default
+    stream->record_audio = false; // Disable audio recording by default
+
+    // Tiered retention defaults
+    stream->tier_critical_multiplier = 3.0;
+    stream->tier_important_multiplier = 2.0;
+    stream->tier_ephemeral_multiplier = 0.25;
+    stream->storage_priority = 5;
+
+    // INT_01 observation evidence is off by default (contract section 13)
+    stream->observation_evidence_enabled = false;
+    stream->observation_labels[0] = '\0';
+    stream->observation_max_age_days = OBSERVATION_DEFAULT_MAX_AGE_DAYS;
+    stream->observation_max_bytes = OBSERVATION_DEFAULT_MAX_BYTES;
+}
+
+int config_reset_stream_slots(config_t *config) {
+    if (!config) return -1;
+
+    pthread_mutex_lock(&mp4_faststart_mutex);
+
+    if (!config->streams ||
+        config->max_streams <= 0 || config->max_streams > MAX_STREAMS) {
+        pthread_mutex_unlock(&mp4_faststart_mutex);
+        return -1;
+    }
+
+    for (int i = 0; i < config->max_streams; i++) {
+        init_stream_config_defaults(&config->streams[i]);
+    }
+
+    pthread_mutex_unlock(&mp4_faststart_mutex);
+    return 0;
+}
+
 // Default configuration values
 void load_default_config(config_t *config) {
     if (!config) return;
+
+    pthread_mutex_lock(&mp4_faststart_mutex);
 
     // Free any existing dynamic streams array before zeroing the struct
     if (config->streams) {
@@ -351,6 +499,7 @@ void load_default_config(config_t *config) {
     if (!config->streams) {
         // Fatal: we can't run without a streams array. Caller will detect NULL.
         log_error("load_default_config: failed to allocate streams array");
+        pthread_mutex_unlock(&mp4_faststart_mutex);
         return;
     }
 
@@ -370,6 +519,9 @@ void load_default_config(config_t *config) {
             num_cores = (int)sc_cores;
         }
 
+        // Bound to useful range before multiplying to avoid signed overflow UB.
+        if (num_cores > 64) num_cores = 64;
+
         config->web_thread_pool_size = (num_cores > 0) ? (num_cores * 2) : 8;
         if (config->web_thread_pool_size < 2)   config->web_thread_pool_size = 2;
         if (config->web_thread_pool_size > 128) config->web_thread_pool_size = 128;
@@ -386,12 +538,12 @@ void load_default_config(config_t *config) {
     config->syslog_facility = LOG_USER;
 
     // Storage settings
-    safe_strcpy(config->storage_path, "/var/lib/lightnvr/recordings", MAX_PATH_LENGTH, 0);
+    safe_strcpy(config->storage_path, "/var/lib/lightnvr/data/recordings", MAX_PATH_LENGTH, 0);
     config->storage_path_hls[0] = '\0'; // Empty by default, will use storage_path if not specified
     config->max_storage_size = 0; // 0 means unlimited
     config->retention_days = 30;
     config->auto_delete_oldest = true;
-    config_set_mp4_faststart(config, true);
+    config->mp4_faststart = true; // mp4_faststart_mutex is already held.
 
     // Capacity-based retention: keep 10% of the volume free by default so the
     // disk is self-bounding even when retention_days exceeds what fits.
@@ -406,14 +558,14 @@ void load_default_config(config_t *config) {
 
     // MP4 recording settings
     config->record_mp4_directly = false;
-    safe_strcpy(config->mp4_storage_path, "/var/lib/lightnvr/recordings/mp4", sizeof(config->mp4_storage_path), 0);
+    safe_strcpy(config->mp4_storage_path, "/var/lib/lightnvr/data/recordings/mp4", sizeof(config->mp4_storage_path), 0);
     safe_strcpy(config->mp4_directory_format, "year_month_day",
                 sizeof(config->mp4_directory_format), 0);
     config->mp4_segment_duration = 900; // 15 minutes
     config->mp4_retention_days = 30;
 
     // Models settings
-    safe_strcpy(config->models_path, "/var/lib/lightnvr/models", MAX_PATH_LENGTH, 0);
+    safe_strcpy(config->models_path, "/var/lib/lightnvr/data/models", MAX_PATH_LENGTH, 0);
     
     // API detection settings
     safe_strcpy(config->api_detection_url, "http://localhost:8000/api/v1/detect", MAX_URL_LENGTH, 0);
@@ -437,7 +589,7 @@ void load_default_config(config_t *config) {
     safe_strcpy(config->detection_engine.delegate, "xnnpack", 16, 0);
 
     // Database settings
-    safe_strcpy(config->db_path, "/var/lib/lightnvr/lightnvr.db", MAX_PATH_LENGTH, 0);
+    safe_strcpy(config->db_path, "/var/lib/lightnvr/data/database/lightnvr.db", MAX_PATH_LENGTH, 0);
     /* Full runtime backups are opt-in.  Large, continuously-written NVR
      * databases can otherwise create substantial periodic I/O and page-cache
      * pressure.  Initial and clean-shutdown backups remain enabled. */
@@ -488,7 +640,7 @@ void load_default_config(config_t *config) {
     // Memory optimization
     config->buffer_size = 1024; // 1024 KB (1 MB) buffer size
     config->use_swap = true;
-    safe_strcpy(config->swap_file, "/var/lib/lightnvr/swap", MAX_PATH_LENGTH, 0);
+    safe_strcpy(config->swap_file, "/var/lib/lightnvr/data/swap", MAX_PATH_LENGTH, 0);
     config->swap_size = (uint64_t)128 * 1024 * 1024; // 128MB swap
     
     // Hardware acceleration
@@ -539,30 +691,8 @@ void load_default_config(config_t *config) {
     config->onvif_discovery_interval = 300;   // 5 minutes between scans
     safe_strcpy(config->onvif_discovery_network, "auto", sizeof(config->onvif_discovery_network), 0);
 
-    // Initialize default values for detection-based recording in streams
     for (int i = 0; i < config->max_streams; i++) {
-        config->streams[i].detection_based_recording = false;
-        config->streams[i].detection_model[0] = '\0';
-        config->streams[i].detection_interval = 10; // Check every 10 seconds
-        config->streams[i].detection_threshold = 0.5f; // 50% confidence threshold
-        config->streams[i].pre_detection_buffer = 5; // 5 seconds before detection
-        config->streams[i].post_detection_buffer = 10; // 10 seconds after detection
-        config->streams[i].detection_api_url[0] = '\0'; // Empty = use global config
-        safe_strcpy(config->streams[i].detection_object_filter, "none", sizeof(config->streams[i].detection_object_filter), 0);
-        config->streams[i].streaming_enabled = true; // Enable streaming by default
-        config->streams[i].record_audio = false; // Disable audio recording by default
-
-        // Tiered retention defaults
-        config->streams[i].tier_critical_multiplier = 3.0;
-        config->streams[i].tier_important_multiplier = 2.0;
-        config->streams[i].tier_ephemeral_multiplier = 0.25;
-        config->streams[i].storage_priority = 5;
-
-        // INT_01 observation evidence is off by default (contract section 13)
-        config->streams[i].observation_evidence_enabled = false;
-        config->streams[i].observation_labels[0] = '\0';
-        config->streams[i].observation_max_age_days = OBSERVATION_DEFAULT_MAX_AGE_DAYS;
-        config->streams[i].observation_max_bytes = OBSERVATION_DEFAULT_MAX_BYTES;
+        init_stream_config_defaults(&config->streams[i]);
     }
 
     // MQTT settings for detection event streaming
@@ -585,6 +715,7 @@ void load_default_config(config_t *config) {
 
     // Host and hardware health defaults from OPS-03.
     system_health_policy_settings_defaults(&config->health);
+    pthread_mutex_unlock(&mp4_faststart_mutex);
 }
 
 // Ensure all required directories exist
@@ -634,10 +765,6 @@ static int ensure_directories(const config_t *config) {
     int cfg_log_fd = open(config->log_file, O_WRONLY | O_CREAT | O_APPEND, 0640);
     if (cfg_log_fd < 0) {
         log_warn("Log file %s is not writable: %s", config->log_file, strerror(errno));
-        // Try to fix log directory permissions
-        if (chmod_parent(config->log_file, 0755)) {
-            log_warn("Failed to change log directory permissions: %s", strerror(errno));
-        }
     } else {
         close(cfg_log_fd);
     }
@@ -657,9 +784,9 @@ int validate_config(config_t *config) {
     }
 
     if (config->auth_absolute_timeout_hours < config->auth_timeout_hours) {
-        log_warn("auth_absolute_timeout_hours (%d) is less than auth_timeout_hours (%d); clamping to the idle timeout",
+        log_warn("auth_absolute_timeout_hours (%d) is less than auth_timeout_hours (%d); clamping idle timeout to the absolute timeout",
                  config->auth_absolute_timeout_hours, config->auth_timeout_hours);
-        config->auth_absolute_timeout_hours = config->auth_timeout_hours;
+        config->auth_timeout_hours = config->auth_absolute_timeout_hours;
     }
     
     // Check for required paths
@@ -711,7 +838,10 @@ int validate_config(config_t *config) {
                  config->storage_min_free_pct);
         config->storage_min_free_pct = config->storage_min_free_pct < 0 ? 0 : 90;
     }
-    if (config->storage_pressure_emergency_pct < 0.0 ||
+    if (!isfinite(config->storage_pressure_emergency_pct) ||
+        !isfinite(config->storage_pressure_critical_pct) ||
+        !isfinite(config->storage_pressure_warning_pct) ||
+        config->storage_pressure_emergency_pct < 0.0 ||
         config->storage_pressure_emergency_pct >= config->storage_pressure_critical_pct ||
         config->storage_pressure_critical_pct >= config->storage_pressure_warning_pct ||
         config->storage_pressure_warning_pct > 100.0) {
@@ -754,13 +884,17 @@ int validate_config(config_t *config) {
 void config_set_detection_grace_period(config_t *config, int seconds) {
     if (seconds < 0)  seconds = 0;
     if (seconds > 60) seconds = 60;
+    pthread_mutex_lock(&mp4_faststart_mutex);
     config->detection_grace_period = seconds;
+    pthread_mutex_unlock(&mp4_faststart_mutex);
 }
 
 void config_set_detection_engine_threads(config_t *config, int threads) {
     if (threads < 1)  threads = 1;
     if (threads > 16) threads = 16;
+    pthread_mutex_lock(&mp4_faststart_mutex);
     config->detection_engine.num_threads = threads;
+    pthread_mutex_unlock(&mp4_faststart_mutex);
 }
 
 bool config_set_detection_engine_delegate(config_t *config, const char *delegate) {
@@ -769,14 +903,52 @@ bool config_set_detection_engine_delegate(config_t *config, const char *delegate
          strcmp(delegate, "none") != 0)) {
         return false;
     }
+    pthread_mutex_lock(&mp4_faststart_mutex);
     safe_strcpy(config->detection_engine.delegate, delegate,
                 sizeof(config->detection_engine.delegate), 0);
+    pthread_mutex_unlock(&mp4_faststart_mutex);
     return true;
+}
+
+typedef struct {
+    config_t *config;
+    bool *ini_present;
+} config_ini_context_t;
+
+// Match the INI section/key spelling to the corresponding environment mapping.
+static void mark_ini_option(const char *section, const char *name, bool *ini_present) {
+    const char *prefix = NULL;
+    const char *key = name;
+    if (strcmp(section, "general") == 0) prefix = "";
+    else if (strcmp(section, "storage") == 0) {
+        prefix = strcmp(name, "retention_days") == 0 ? "" : "STORAGE_";
+        if (strcmp(name, "path") != 0 && strcmp(name, "retention_days") != 0) return;
+    } else if (strcmp(section, "database") == 0) prefix = "DB_";
+    else if (strcmp(section, "web") == 0) {
+        prefix = (strcmp(name, "audio_disabled") == 0 || strcmp(name, "demo_mode") == 0) ? "" : "WEB_";
+    } else if (strcmp(section, "go2rtc") == 0) {
+        prefix = (strncmp(name, "turn_", 5) == 0 || strncmp(name, "webrtc_connection_", 18) == 0 ||
+                  strncmp(name, "webrtc_ice_", 11) == 0) ? "" : "GO2RTC_";
+        if (strcmp(name, "webrtc_port") == 0) key = "webrtc_listen_port";
+    } else return;
+
+    char mapped_name[128];
+    int length = snprintf(mapped_name, sizeof(mapped_name), "%s%s", prefix, key);
+    if (length < 0 || (size_t)length >= sizeof(mapped_name)) return;
+    for (char *p = mapped_name; *p; ++p) *p = (char)toupper((unsigned char)*p);
+    for (size_t i = 0; i < ENV_MAPPING_COUNT; ++i) {
+        if (strcmp(mapped_name, env_config_mappings[i].env_name) == 0) {
+            ini_present[i] = true;
+            break;
+        }
+    }
 }
 
 // Handler function for inih
 static int config_ini_handler(void* user, const char* section, const char* name, const char* value) {
-    config_t* config = (config_t*)user;
+    config_ini_context_t *context = (config_ini_context_t *)user;
+    config_t *config = context->config;
+    mark_ini_option(section, name, context->ini_present);
     
     // General settings
     if (strcmp(section, "general") == 0) {
@@ -787,12 +959,17 @@ static int config_ini_handler(void* user, const char* section, const char* name,
         } else if (strcmp(name, "log_level") == 0) {
             config->log_level = safe_atoi(value, 0);
         } else if (strcmp(name, "syslog_enabled") == 0) {
-            config->syslog_enabled = (strcmp(value, "true") == 0 || strcmp(value, "1") == 0);
+            bool parsed_bool = false;
+            if (!parse_bool_strict(value, &parsed_bool)) {
+                log_error("Invalid boolean value for general.syslog_enabled: '%s'", value);
+                return 0;
+            }
+            config->syslog_enabled = parsed_bool;
         } else if (strcmp(name, "syslog_ident") == 0) {
             safe_strcpy(config->syslog_ident, value, sizeof(config->syslog_ident), 0);
         } else if (strcmp(name, "syslog_facility") == 0) {
             // Parse syslog facility - support both numeric and string values
-            if (isdigit(value[0])) {
+            if (isdigit((unsigned char)value[0])) {
                 config->syslog_facility = safe_atoi(value, 0);
             } else {
                 // Map facility names to values (LOG_USER is also the default)
@@ -854,7 +1031,18 @@ static int config_ini_handler(void* user, const char* section, const char* name,
         } else if (strcmp(name, "path_hls") == 0) {
             safe_strcpy(config->storage_path_hls, value, MAX_PATH_LENGTH, 0);
         } else if (strcmp(name, "max_size") == 0) {
-            config->max_storage_size = strtoull(value, NULL, 10);
+            char *endptr = NULL;
+            errno = 0;
+            if (value[0] == '\0' || strspn(value, "0123456789") != strlen(value)) {
+                log_warn("Ignoring invalid max_size '%s'", value);
+            } else {
+                unsigned long long parsed = strtoull(value, &endptr, 10);
+                if (errno == ERANGE || endptr == value || *endptr != '\0') {
+                    log_warn("Ignoring out-of-range max_size '%s'", value);
+                } else {
+                    config->max_storage_size = parsed;
+                }
+            }
         } else if (strcmp(name, "retention_days") == 0) {
             config->retention_days = safe_atoi(value, 0);
         } else if (strcmp(name, "auto_delete_oldest") == 0) {
@@ -864,11 +1052,41 @@ static int config_ini_handler(void* user, const char* section, const char* name,
         } else if (strcmp(name, "min_free_pct") == 0) {
             config->storage_min_free_pct = safe_atoi(value, 10);
         } else if (strcmp(name, "pressure_warning_pct") == 0) {
-            config->storage_pressure_warning_pct = strtod(value, NULL);
+            char *endptr = NULL;
+            errno = 0;
+            double parsed = strtod(value, &endptr);
+            while (endptr && isspace((unsigned char)*endptr)) {
+                endptr++;
+            }
+            if (endptr == value || (endptr && *endptr != '\0') || errno == ERANGE || !isfinite(parsed)) {
+                log_warn("Ignoring invalid pressure_warning_pct '%s'", value);
+            } else {
+                config->storage_pressure_warning_pct = parsed;
+            }
         } else if (strcmp(name, "pressure_critical_pct") == 0) {
-            config->storage_pressure_critical_pct = strtod(value, NULL);
+            char *endptr = NULL;
+            errno = 0;
+            double parsed = strtod(value, &endptr);
+            while (endptr && isspace((unsigned char)*endptr)) {
+                endptr++;
+            }
+            if (endptr == value || (endptr && *endptr != '\0') || errno == ERANGE || !isfinite(parsed)) {
+                log_warn("Ignoring invalid pressure_critical_pct '%s'", value);
+            } else {
+                config->storage_pressure_critical_pct = parsed;
+            }
         } else if (strcmp(name, "pressure_emergency_pct") == 0) {
-            config->storage_pressure_emergency_pct = strtod(value, NULL);
+            char *endptr = NULL;
+            errno = 0;
+            double parsed = strtod(value, &endptr);
+            while (endptr && isspace((unsigned char)*endptr)) {
+                endptr++;
+            }
+            if (endptr == value || (endptr && *endptr != '\0') || errno == ERANGE || !isfinite(parsed)) {
+                log_warn("Ignoring invalid pressure_emergency_pct '%s'", value);
+            } else {
+                config->storage_pressure_emergency_pct = parsed;
+            }
         } else if (strcmp(name, "record_mp4_directly") == 0) {
             config->record_mp4_directly = (strcmp(value, "true") == 0 || strcmp(value, "1") == 0);
         } else if (strcmp(name, "mp4_path") == 0) {
@@ -993,27 +1211,62 @@ static int config_ini_handler(void* user, const char* section, const char* name,
         } else if (strcmp(name, "root") == 0) {
             safe_strcpy(config->web_root, value, MAX_PATH_LENGTH, 0);
         } else if (strcmp(name, "ssl_enabled") == 0) {
-            config->web_ssl_enabled = (strcmp(value, "true") == 0 || strcmp(value, "1") == 0);
+            bool parsed_bool = false;
+            if (!parse_bool_strict(value, &parsed_bool)) {
+                log_error("Invalid boolean value for web.ssl_enabled: '%s'", value);
+                return 0;
+            }
+            config->web_ssl_enabled = parsed_bool;
         } else if (strcmp(name, "ssl_cert_path") == 0) {
             safe_strcpy(config->web_ssl_cert_path, value, sizeof(config->web_ssl_cert_path), 0);
         } else if (strcmp(name, "ssl_key_path") == 0) {
             safe_strcpy(config->web_ssl_key_path, value, sizeof(config->web_ssl_key_path), 0);
         } else if (strcmp(name, "auth_enabled") == 0) {
-            config->web_auth_enabled = (strcmp(value, "true") == 0 || strcmp(value, "1") == 0);
+            bool parsed_bool = false;
+            if (!parse_bool_strict(value, &parsed_bool)) {
+                log_error("Invalid boolean value for web.auth_enabled: '%s'", value);
+                return 0;
+            }
+            config->web_auth_enabled = parsed_bool;
         } else if (strcmp(name, "username") == 0) {
             safe_strcpy(config->web_username, value, sizeof(config->web_username), 0);
         } else if (strcmp(name, "password") == 0) {
             safe_strcpy(config->web_password, value, sizeof(config->web_password), 0);
         } else if (strcmp(name, "audio_disabled") == 0) {
-            config->audio_disabled = (strcmp(value, "true") == 0 || strcmp(value, "1") == 0);
+            bool parsed_bool = false;
+            if (!parse_bool_strict(value, &parsed_bool)) {
+                log_error("Invalid boolean value for web.audio_disabled: '%s'", value);
+                return 0;
+            }
+            config->audio_disabled = parsed_bool;
         } else if (strcmp(name, "auto_disabled") == 0) {
-            config->auto_disabled = (strcmp(value, "true") == 0 || strcmp(value, "1") == 0);
+            bool parsed_bool = false;
+            if (!parse_bool_strict(value, &parsed_bool)) {
+                log_error("Invalid boolean value for web.auto_disabled: '%s'", value);
+                return 0;
+            }
+            config->auto_disabled = parsed_bool;
         } else if (strcmp(name, "webrtc_disabled") == 0) {
-            config->webrtc_disabled = (strcmp(value, "true") == 0 || strcmp(value, "1") == 0);
+            bool parsed_bool = false;
+            if (!parse_bool_strict(value, &parsed_bool)) {
+                log_error("Invalid boolean value for web.webrtc_disabled: '%s'", value);
+                return 0;
+            }
+            config->webrtc_disabled = parsed_bool;
         } else if (strcmp(name, "hls_disabled") == 0) {
-            config->hls_disabled = (strcmp(value, "true") == 0 || strcmp(value, "1") == 0);
+            bool parsed_bool = false;
+            if (!parse_bool_strict(value, &parsed_bool)) {
+                log_error("Invalid boolean value for web.hls_disabled: '%s'", value);
+                return 0;
+            }
+            config->hls_disabled = parsed_bool;
         } else if (strcmp(name, "mse_disabled") == 0) {
-            config->mse_disabled = (strcmp(value, "true") == 0 || strcmp(value, "1") == 0);
+            bool parsed_bool = false;
+            if (!parse_bool_strict(value, &parsed_bool)) {
+                log_error("Invalid boolean value for web.mse_disabled: '%s'", value);
+                return 0;
+            }
+            config->mse_disabled = parsed_bool;
         } else if (strcmp(name, "default_playback_transport") == 0) {
             if (playback_transport_is_valid(value)) {
                 safe_strcpy(config->default_playback_transport, value,
@@ -1049,9 +1302,19 @@ static int config_ini_handler(void* user, const char* section, const char* name,
         } else if (strcmp(name, "demo_mode") == 0) {
             config->demo_mode = (strcmp(value, "true") == 0 || strcmp(value, "1") == 0);
         } else if (strcmp(name, "force_mfa_on_login") == 0) {
-            config->force_mfa_on_login = (strcmp(value, "true") == 0 || strcmp(value, "1") == 0);
+            bool parsed_bool = false;
+            if (!parse_bool_strict(value, &parsed_bool)) {
+                log_error("Invalid boolean value for web.force_mfa_on_login: '%s'", value);
+                return 0;
+            }
+            config->force_mfa_on_login = parsed_bool;
         } else if (strcmp(name, "login_rate_limit_enabled") == 0) {
-            config->login_rate_limit_enabled = (strcmp(value, "true") == 0 || strcmp(value, "1") == 0);
+            bool parsed_bool = false;
+            if (!parse_bool_strict(value, &parsed_bool)) {
+                log_error("Invalid boolean value for web.login_rate_limit_enabled: '%s'", value);
+                return 0;
+            }
+            config->login_rate_limit_enabled = parsed_bool;
         } else if (strcmp(name, "login_rate_limit_max_attempts") == 0) {
             config->login_rate_limit_max_attempts = safe_atoi(value, 0);
             if (config->login_rate_limit_max_attempts < 1) {
@@ -1062,6 +1325,34 @@ static int config_ini_handler(void* user, const char* section, const char* name,
             if (config->login_rate_limit_window_seconds < 10) {
                 config->login_rate_limit_window_seconds = 10; // Minimum 10 seconds
             }
+        } else if (strcmp(name, "web_compression_enabled") == 0) {
+            config->web_compression_enabled = (strcmp(value, "true") == 0 || strcmp(value, "1") == 0);
+        } else if (strcmp(name, "web_use_minified_assets") == 0) {
+            config->web_use_minified_assets = (strcmp(value, "true") == 0 || strcmp(value, "1") == 0);
+        } else if (strcmp(name, "web_cache_max_age_html") == 0) {
+            int v = safe_atoi(value, 0);
+            if (v < 0) v = 0;
+            config->web_cache_max_age_html = v;
+        } else if (strcmp(name, "web_cache_max_age_css") == 0) {
+            int v = safe_atoi(value, 0);
+            if (v < 0) v = 0;
+            config->web_cache_max_age_css = v;
+        } else if (strcmp(name, "web_cache_max_age_js") == 0) {
+            int v = safe_atoi(value, 0);
+            if (v < 0) v = 0;
+            config->web_cache_max_age_js = v;
+        } else if (strcmp(name, "web_cache_max_age_images") == 0) {
+            int v = safe_atoi(value, 0);
+            if (v < 0) v = 0;
+            config->web_cache_max_age_images = v;
+        } else if (strcmp(name, "web_cache_max_age_fonts") == 0) {
+            int v = safe_atoi(value, 0);
+            if (v < 0) v = 0;
+            config->web_cache_max_age_fonts = v;
+        } else if (strcmp(name, "web_cache_max_age_default") == 0) {
+            int v = safe_atoi(value, 0);
+            if (v < 0) v = 0;
+            config->web_cache_max_age_default = v;
         } else if (strcmp(name, "web_thread_pool_size") == 0) {
             int v = safe_atoi(value, 0);
             if (v < 2)   v = 2;
@@ -1076,12 +1367,13 @@ static int config_ini_handler(void* user, const char* section, const char* name,
             if (new_max < 1)          new_max = 1;
             if (new_max > MAX_STREAMS) new_max = MAX_STREAMS;
             if (new_max != config->max_streams) {
+                int old_max = config->max_streams;
                 stream_config_t *p = realloc(config->streams, new_max * sizeof(stream_config_t));
                 if (p) {
-                    // Zero-initialise newly added slots when expanding
-                    if (new_max > config->max_streams) {
-                        memset(p + config->max_streams, 0,
-                               (new_max - config->max_streams) * sizeof(stream_config_t));
+                    // Give each new slot its own complete defaults. Never copy a
+                    // potentially configured stream into an unrelated slot.
+                    for (int i = old_max; i < new_max; i++) {
+                        init_stream_config_defaults(&p[i]);
                     }
                     config->streams    = p;
                     config->max_streams = new_max;
@@ -1089,6 +1381,7 @@ static int config_ini_handler(void* user, const char* section, const char* name,
                 } else {
                     log_error("Failed to realloc streams array for max_streams=%d, keeping %d",
                               new_max, config->max_streams);
+                    return 0;
                 }
             }
         }
@@ -1113,7 +1406,20 @@ static int config_ini_handler(void* user, const char* section, const char* name,
         } else if (strcmp(name, "swap_file") == 0) {
             safe_strcpy(config->swap_file, value, MAX_PATH_LENGTH, 0);
         } else if (strcmp(name, "swap_size") == 0) {
-            config->swap_size = strtoull(value, NULL, 10);
+            char *endptr = NULL;
+            errno = 0;
+
+            if (value[0] == '\0' || strspn(value, "0123456789") != strlen(value)) {
+                log_warn("Invalid swap_size '%s': expected a non-negative integer. Keeping previous value.", value);
+            } else {
+                unsigned long long parsed = strtoull(value, &endptr, 10);
+                if (errno == ERANGE || endptr == value || *endptr != '\0') {
+                    log_warn("Invalid swap_size '%s': expected a non-negative integer in range. Keeping previous value.",
+                             value);
+                } else {
+                    config->swap_size = parsed;
+                }
+            }
         }
     }
     // Hardware acceleration
@@ -1133,15 +1439,40 @@ static int config_ini_handler(void* user, const char* section, const char* name,
         } else if (strcmp(name, "config_dir") == 0) {
             safe_strcpy(config->go2rtc_config_dir, value, MAX_PATH_LENGTH, 0);
         } else if (strcmp(name, "api_port") == 0) {
-            config->go2rtc_api_port = safe_atoi(value, 0);
+            int port = safe_atoi(value, -1);
+            if (port < 0 || port > 65535) {
+                log_error("Invalid go2rtc api_port: %d (expected 0-65535)", port);
+                return 0;
+            }
+            config->go2rtc_api_port = port;
         } else if (strcmp(name, "rtsp_port") == 0) {
-            config->go2rtc_rtsp_port = safe_atoi(value, 0);
+            int port = safe_atoi(value, -1);
+            if (port < 0 || port > 65535) {
+                log_error("Invalid go2rtc rtsp_port: %d (expected 0-65535)", port);
+                return 0;
+            }
+            config->go2rtc_rtsp_port = port;
         } else if (strcmp(name, "webrtc_port") == 0 || strcmp(name, "webrtc_listen_port") == 0) {
-            config->go2rtc_webrtc_listen_port = safe_atoi(value, 0);
+            int port = safe_atoi(value, -1);
+            if (port < 0 || port > 65535) {
+                log_error("Invalid go2rtc webrtc_listen_port: %d (expected 0-65535)", port);
+                return 0;
+            }
+            config->go2rtc_webrtc_listen_port = port;
         } else if (strcmp(name, "webrtc_enabled") == 0) {
-            config->go2rtc_webrtc_enabled = (strcmp(value, "true") == 0 || strcmp(value, "1") == 0);
+            bool parsed_bool = false;
+            if (!parse_bool_strict(value, &parsed_bool)) {
+                log_error("Invalid go2rtc webrtc_enabled value: '%s' (expected true/false/1/0/yes/no/on/off)", value);
+                return 0;
+            }
+            config->go2rtc_webrtc_enabled = parsed_bool;
         } else if (strcmp(name, "stun_enabled") == 0) {
-            config->go2rtc_stun_enabled = (strcmp(value, "true") == 0 || strcmp(value, "1") == 0);
+            bool parsed_bool = false;
+            if (!parse_bool_strict(value, &parsed_bool)) {
+                log_error("Invalid go2rtc stun_enabled value: '%s' (expected true/false/1/0/yes/no/on/off)", value);
+                return 0;
+            }
+            config->go2rtc_stun_enabled = parsed_bool;
         } else if (strcmp(name, "stun_server") == 0) {
             safe_strcpy(config->go2rtc_stun_server, value, sizeof(config->go2rtc_stun_server), 0);
         } else if (strcmp(name, "external_ip") == 0) {
@@ -1173,8 +1504,16 @@ static int config_ini_handler(void* user, const char* section, const char* name,
         } else if (strcmp(name, "turn_server_url") == 0) {
             safe_strcpy(config->turn_server_url, value, sizeof(config->turn_server_url), 0);
         } else if (strcmp(name, "turn_username") == 0) {
+            if (contains_unsupported_ini_credential_chars(value, sizeof(config->turn_username))) {
+                log_error("Invalid go2rtc.turn_username in INI: unsupported characters or value too long");
+                return 0;
+            }
             safe_strcpy(config->turn_username, value, sizeof(config->turn_username), 0);
         } else if (strcmp(name, "turn_password") == 0) {
+            if (contains_unsupported_ini_credential_chars(value, sizeof(config->turn_password))) {
+                log_error("Invalid go2rtc.turn_password in INI: unsupported characters or value too long");
+                return 0;
+            }
             safe_strcpy(config->turn_password, value, sizeof(config->turn_password), 0);
         }
     }
@@ -1215,7 +1554,12 @@ static int config_ini_handler(void* user, const char* section, const char* name,
         } else if (strcmp(name, "topic_prefix") == 0) {
             safe_strcpy(config->mqtt_topic_prefix, value, sizeof(config->mqtt_topic_prefix), 0);
         } else if (strcmp(name, "tls_enabled") == 0) {
-            config->mqtt_tls_enabled = (strcmp(value, "true") == 0 || strcmp(value, "1") == 0);
+            bool tls_enabled = false;
+            if (!parse_bool_strict(value, &tls_enabled)) {
+                log_error("Invalid mqtt.tls_enabled value '%s' (expected true/false, yes/no, on/off, 1/0)", value ? value : "(null)");
+                return 0;
+            }
+            config->mqtt_tls_enabled = tls_enabled;
         } else if (strcmp(name, "keepalive") == 0) {
             config->mqtt_keepalive = safe_atoi(value, 0);
             if (config->mqtt_keepalive < 5) {
@@ -1250,48 +1594,129 @@ static int config_ini_handler(void* user, const char* section, const char* name,
 }
 
 // Load configuration from file using inih
-static int load_config_from_file(const char *filename, config_t *config) {
-    // Use inih to parse the INI file
-    int result = ini_parse(filename, config_ini_handler, config);
-    
+static int load_config_from_file(const char *filename, config_t *config, bool *ini_present) {
+    // Parsing may resize streams, so the temporary copy needs its own array.
+    pthread_mutex_lock(&mp4_faststart_mutex);
+    config_t temp_config = *config;
+    temp_config.streams = NULL;
+    if (config->streams && config->max_streams > 0) {
+        size_t bytes = (size_t)config->max_streams * sizeof(stream_config_t);
+        temp_config.streams = malloc(bytes);
+        if (!temp_config.streams) {
+            pthread_mutex_unlock(&mp4_faststart_mutex);
+            log_error("Could not copy streams array before parsing %s", filename);
+            return -1;
+        }
+        memcpy(temp_config.streams, config->streams, bytes);
+    }
+    pthread_mutex_unlock(&mp4_faststart_mutex);
+
+    // Use inih to parse the INI file through a locked descriptor
+    config_ini_context_t context = {&temp_config, ini_present};
+    int result = -1;
+    int cfg_fd = -1;
+    FILE *cfg_file = NULL;
+    struct flock rdlock;
+    struct stat st;
+
+    memset(&rdlock, 0, sizeof(rdlock));
+    rdlock.l_type = F_RDLCK;
+    rdlock.l_whence = SEEK_SET;
+    rdlock.l_start = 0;
+    rdlock.l_len = 0;  // whole file
+
+    pthread_mutex_lock(&config_in_place_mutex);
+    cfg_fd = open(filename, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (cfg_fd >= 0 && fstat(cfg_fd, &st) == 0 && S_ISREG(st.st_mode) &&
+        fcntl(cfg_fd, F_SETLKW, &rdlock) == 0) {
+        cfg_file = fdopen(cfg_fd, "r");
+        if (cfg_file) result = ini_parse_file(cfg_file, config_ini_handler, &context);
+    }
+
+    if (cfg_file) {
+        fclose(cfg_file);
+    } else if (cfg_fd >= 0) {
+        close(cfg_fd);
+    }
+    pthread_mutex_unlock(&config_in_place_mutex);
+
     if (result < 0) {
+        free(temp_config.streams);
         log_warn("Could not read config file %s", filename);
         return -1;
     } else if (result > 0) {
+        free(temp_config.streams);
         log_warn("Error in config file %s at line %d", filename, result);
         return -1;
     }
-    
+
+    pthread_mutex_lock(&mp4_faststart_mutex);
+    free(config->streams);
+    *config = temp_config;
+    pthread_mutex_unlock(&mp4_faststart_mutex);
     return 0;
 }
 
 // Load stream configurations from database
 int load_stream_configs(config_t *config) {
-    if (!config || !config->streams) return -1;
+    if (!config) return -1;
 
-    if (config->max_streams <= 0 || config->max_streams > MAX_STREAMS) {
-        log_error("load_stream_configs: invalid max_streams value (%d)", config->max_streams);
+    pthread_mutex_lock(&stream_save_mutex);
+    pthread_mutex_lock(&mp4_faststart_mutex);
+    stream_config_t *initial_streams = config->streams;
+    int initial_max_streams = config->max_streams;
+    if (!initial_streams || initial_max_streams <= 0 || initial_max_streams > MAX_STREAMS) {
+        pthread_mutex_unlock(&mp4_faststart_mutex);
+        log_error("load_stream_configs: invalid max_streams value (%d)", initial_max_streams);
+        pthread_mutex_unlock(&stream_save_mutex);
         return -1;
     }
 
-    size_t max_streams = (size_t)config->max_streams;
+    size_t max_streams = (size_t)initial_max_streams;
     if (max_streams > SIZE_MAX / sizeof(stream_config_t)) {
+        pthread_mutex_unlock(&mp4_faststart_mutex);
         log_error("load_stream_configs: max_streams causes size overflow");
+        pthread_mutex_unlock(&stream_save_mutex);
         return -1;
     }
-
-    // Clear existing stream configurations
-    memset(config->streams, 0, sizeof(stream_config_t) * max_streams);
+    size_t snapshot_bytes = max_streams * sizeof(stream_config_t);
+    stream_config_t *initial_snapshot = malloc(snapshot_bytes);
+    if (!initial_snapshot) {
+        pthread_mutex_unlock(&mp4_faststart_mutex);
+        log_error("load_stream_configs: out of memory allocating stream snapshot");
+        pthread_mutex_unlock(&stream_save_mutex);
+        return -1;
+    }
+    memcpy(initial_snapshot, initial_streams, snapshot_bytes);
+    pthread_mutex_unlock(&mp4_faststart_mutex);
 
     // Get stream count from database
     int count = count_stream_configs();
     if (count < 0) {
         log_error("Failed to count stream configurations in database");
+        free(initial_snapshot);
+        pthread_mutex_unlock(&stream_save_mutex);
         return -1;
     }
 
     if (count == 0) {
+        pthread_mutex_lock(&mp4_faststart_mutex);
+        if (config->streams != initial_streams ||
+            config->max_streams != initial_max_streams ||
+            memcmp(config->streams, initial_snapshot, snapshot_bytes) != 0) {
+            pthread_mutex_unlock(&mp4_faststart_mutex);
+            free(initial_snapshot);
+            pthread_mutex_unlock(&stream_save_mutex);
+            return -1;
+        }
+        for (size_t i = 0; i < max_streams; i++) {
+            init_stream_config_defaults(&config->streams[i]);
+        }
+        pthread_mutex_unlock(&mp4_faststart_mutex);
+        free(initial_snapshot);
+
         log_info("No stream configurations found in database");
+        pthread_mutex_unlock(&stream_save_mutex);
         return 0;
     }
 
@@ -1306,28 +1731,82 @@ int load_stream_configs(config_t *config) {
     stream_config_t *db_streams = calloc(load_capacity, sizeof(stream_config_t));
     if (!db_streams) {
         log_error("load_stream_configs: out of memory allocating %zu stream configs", load_capacity);
+        free(initial_snapshot);
+        pthread_mutex_unlock(&stream_save_mutex);
         return -1;
     }
     int loaded = get_all_stream_configs(db_streams, (int)load_capacity);
     if (loaded < 0) {
         log_error("Failed to load stream configurations from database");
         free(db_streams);
+        free(initial_snapshot);
+        pthread_mutex_unlock(&stream_save_mutex);
         return -1;
+    }
+
+    // Publish stream configurations under the same mutex used by snapshot readers.
+    pthread_mutex_lock(&mp4_faststart_mutex);
+    if (config->streams != initial_streams ||
+        config->max_streams != initial_max_streams ||
+        memcmp(config->streams, initial_snapshot, snapshot_bytes) != 0) {
+        pthread_mutex_unlock(&mp4_faststart_mutex);
+        free(db_streams);
+        free(initial_snapshot);
+        pthread_mutex_unlock(&stream_save_mutex);
+        return -1;
+    }
+
+    // Reset all slots to defaults first; populated DB rows override these defaults.
+    for (size_t i = 0; i < max_streams; i++) {
+        init_stream_config_defaults(&config->streams[i]);
     }
 
     // Copy stream configurations to config
     for (int i = 0; i < loaded; i++) {
         memcpy(&config->streams[i], &db_streams[i], sizeof(stream_config_t));
     }
+    pthread_mutex_unlock(&mp4_faststart_mutex);
     free(db_streams);
+    free(initial_snapshot);
 
     log_info("Loaded %d stream configurations from database", loaded);
+    pthread_mutex_unlock(&stream_save_mutex);
     return loaded;
+}
+
+typedef struct {
+    const char *name;
+    int idx;
+} db_name_index_entry_t;
+
+static int db_name_index_cmp(const void *a, const void *b) {
+    const db_name_index_entry_t *ea = a;
+    const db_name_index_entry_t *eb = b;
+    return strcmp(ea->name, eb->name);
 }
 
 // Save stream configurations to database with improved timeout protection
 int save_stream_configs(config_t *config) {
     if (!config) return -1;
+    pthread_mutex_lock(&stream_save_mutex);
+    pthread_mutex_lock(&mp4_faststart_mutex);
+    int max_streams = config->max_streams;
+    stream_config_t *initial_streams = config->streams;
+    if (!initial_streams || max_streams <= 0 || max_streams > MAX_STREAMS) {
+        pthread_mutex_unlock(&mp4_faststart_mutex);
+        pthread_mutex_unlock(&stream_save_mutex);
+        return -1;
+    }
+    stream_config_t *streams_snapshot = malloc((size_t)max_streams * sizeof(*streams_snapshot));
+    if (!streams_snapshot) {
+        pthread_mutex_unlock(&mp4_faststart_mutex);
+        log_error("Failed to allocate stream snapshot");
+        pthread_mutex_unlock(&stream_save_mutex);
+        return -1;
+    }
+    memcpy(streams_snapshot, initial_streams,
+           (size_t)max_streams * sizeof(*streams_snapshot));
+    pthread_mutex_unlock(&mp4_faststart_mutex);
     
     int saved = 0;
 
@@ -1337,6 +1816,8 @@ int save_stream_configs(config_t *config) {
     // Begin transaction
     if (begin_transaction() != 0) {
         log_error("Failed to begin transaction for saving stream configurations");
+        free(streams_snapshot);
+        pthread_mutex_unlock(&stream_save_mutex);
         return -1;
     }
 
@@ -1344,138 +1825,246 @@ int save_stream_configs(config_t *config) {
     int count = count_stream_configs();
     if (count < 0) {
         log_error("Failed to count stream configurations in database");
+        free(streams_snapshot);
         rollback_transaction();
+        pthread_mutex_unlock(&stream_save_mutex);
         return -1;
     }
     
-    // Skip stream configuration updates if there are no changes
-    // This is a performance optimization and reduces the chance of locking issues
-    if (count == 0) {
-        log_info("No stream configurations to save");
-        commit_transaction();
-        return 0;
+    // Always continue so initial in-memory stream configs can be inserted
+    // into an empty database. Only skip existing-row loading work when count is zero.
+    if (count > max_streams) {
+        log_error("Cannot replace stream configurations: database has %d streams, exceeds max_streams=%d",
+                  count, max_streams);
+        free(streams_snapshot);
+        rollback_transaction();
+        pthread_mutex_unlock(&stream_save_mutex);
+        return -1;
     }
-    
-    // Get existing stream names (heap-allocated to avoid large stack frames)
-    stream_config_t *db_streams = calloc(config->max_streams, sizeof(stream_config_t));
+
+    stream_config_t *db_streams = calloc((size_t)max_streams, sizeof(*db_streams));
     if (!db_streams) {
         log_error("save_stream_configs: out of memory");
+        free(streams_snapshot);
         rollback_transaction();
-        return -1;
-    }
-    int loaded = get_all_stream_configs(db_streams, config->max_streams);
-    if (loaded < 0) {
-        log_error("Failed to load stream configurations from database");
-        free(db_streams);
-        rollback_transaction();
+        pthread_mutex_unlock(&stream_save_mutex);
         return -1;
     }
 
-    // Check if configurations are identical to avoid unnecessary updates
-    if (loaded == count) {
-        int identical = 1;
-        int config_named_streams = 0;
-
-        for (int i = 0; i < config->max_streams; i++) {
-            if (config->streams[i].name[0] != '\0') {
-                config_named_streams++;
-            }
-        }
-
-        if (config_named_streams != loaded) {
-            identical = 0;
-        }
-
-        for (int i = 0; i < config->max_streams && identical; i++) {
-            if (config->streams[i].name[0] == '\0') {
-                continue;
-            }
-
-            int found = 0;
-            for (int j = 0; j < loaded; j++) {
-                if (strcmp(config->streams[i].name, db_streams[j].name) == 0) {
-                    found = 1;
-                    break;
-                }
-            }
-
-            if (!found) {
-                identical = 0;
-            }
-        }
-
-        if (identical) {
-            /* The database owns stable camera identity and location. Hydrate
-             * both even when no stream configuration write is necessary. */
-            for (int i = 0; i < config->max_streams; i++) {
-                if (config->streams[i].name[0] == '\0') {
-                    continue;
-                }
-                for (int j = 0; j < loaded; j++) {
-                    if (strcmp(config->streams[i].name,
-                               db_streams[j].name) == 0) {
-                        safe_strcpy(config->streams[i].camera_uuid,
-                                    db_streams[j].camera_uuid,
-                                    sizeof(config->streams[i].camera_uuid), 0);
-                        safe_strcpy(config->streams[i].location_uuid,
-                                    db_streams[j].location_uuid,
-                                    sizeof(config->streams[i].location_uuid), 0);
-                        break;
-                    }
-                }
-            }
-            log_info("Stream configurations unchanged, skipping update");
+    int loaded = 0;
+    if (count > 0) {
+        loaded = get_all_stream_configs(db_streams, max_streams);
+        if (loaded < 0) {
+            log_error("Failed to load stream configurations from database");
             free(db_streams);
-            commit_transaction();
-            return loaded;
+            free(streams_snapshot);
+            rollback_transaction();
+            pthread_mutex_unlock(&stream_save_mutex);
+            return -1;
         }
     }
+
+    /* Database-owned identity belongs to each matching stream, regardless of
+     * whether other streams were added, removed, or renamed. */
+    db_name_index_entry_t *db_name_index = NULL;
+    if (loaded > 0) {
+        db_name_index = calloc((size_t)loaded, sizeof(*db_name_index));
+        if (!db_name_index) {
+            log_error("save_stream_configs: out of memory");
+            free(db_streams);
+            free(streams_snapshot);
+            rollback_transaction();
+            pthread_mutex_unlock(&stream_save_mutex);
+            return -1;
+        }
+        for (int j = 0; j < loaded; j++) {
+            db_name_index[j].name = db_streams[j].name;
+            db_name_index[j].idx = j;
+        }
+        qsort(db_name_index, (size_t)loaded, sizeof(*db_name_index), db_name_index_cmp);
+    }
+
+    for (int i = 0; i < max_streams; i++) {
+        if (streams_snapshot[i].name[0] == '\0' || loaded <= 0) continue;
+
+        db_name_index_entry_t key = {
+            .name = streams_snapshot[i].name,
+            .idx = -1
+        };
+        db_name_index_entry_t *found =
+            bsearch(&key, db_name_index, (size_t)loaded, sizeof(*db_name_index), db_name_index_cmp);
+        if (found) {
+            int j = found->idx;
+            safe_strcpy(streams_snapshot[i].camera_uuid,
+                        db_streams[j].camera_uuid,
+                        sizeof(streams_snapshot[i].camera_uuid), 0);
+            safe_strcpy(streams_snapshot[i].location_uuid,
+                        db_streams[j].location_uuid,
+                        sizeof(streams_snapshot[i].location_uuid), 0);
+        }
+    }
+
+    free(db_name_index);
 
     // Delete existing stream configurations
-    // 'loaded' is bounded by config->max_streams (the calloc capacity)
-    if (loaded > config->max_streams) loaded = config->max_streams;
+    // 'loaded' is bounded by max_streams (the calloc capacity)
+    if (loaded > max_streams) loaded = max_streams;
     for (int i = 0; i < loaded; i++) {
         if (delete_stream_config(db_streams[i].name) != 0) {
             log_error("Failed to delete stream configuration: %s", db_streams[i].name);
             free(db_streams);
+            free(streams_snapshot);
             rollback_transaction();
+            pthread_mutex_unlock(&stream_save_mutex);
             return -1;
         }
     }
     free(db_streams);
 
     // Add stream configurations to database
-    for (int i = 0; i < config->max_streams; i++) {
-        if (strlen(config->streams[i].name) > 0) {
+    for (int i = 0; i < max_streams; i++) {
+        if (strlen(streams_snapshot[i].name) > 0) {
             char stream_name[MAX_STREAM_NAME];
-            safe_strcpy(stream_name, config->streams[i].name,
+            safe_strcpy(stream_name, streams_snapshot[i].name,
                         sizeof(stream_name), 0);
-            uint64_t result = add_stream_config(&config->streams[i]);
+            uint64_t result = add_stream_config(&streams_snapshot[i]);
             if (result == 0) {
                 log_error("Failed to add stream configuration: %s", stream_name);
+                free(streams_snapshot);
                 rollback_transaction();
-                return -1;
-            }
-            if (get_stream_config_by_name(stream_name,
-                                          &config->streams[i]) != 0) {
-                log_error("Failed to reload stable identity for stream: %s",
-                          stream_name);
-                rollback_transaction();
+                pthread_mutex_unlock(&stream_save_mutex);
                 return -1;
             }
             saved++;
         }
     }
-    
+
+    // Reload stable identities in one batch to avoid one query per stream.
+    stream_config_t *reloaded_streams = calloc((size_t)max_streams, sizeof(*reloaded_streams));
+    if (!reloaded_streams) {
+        log_error("Failed to allocate stream identity reload buffer");
+        free(streams_snapshot);
+        rollback_transaction();
+        pthread_mutex_unlock(&stream_save_mutex);
+        return -1;
+    }
+    int reloaded_count = get_all_stream_configs(reloaded_streams, max_streams);
+    if (reloaded_count < 0) {
+        log_error("Failed to reload stream configurations after save");
+        free(reloaded_streams);
+        free(streams_snapshot);
+        rollback_transaction();
+        pthread_mutex_unlock(&stream_save_mutex);
+        return -1;
+    }
+
+    int name_index_size = 1;
+    while (name_index_size < (reloaded_count * 2)) name_index_size <<= 1;
+    int *name_index_slots = (int *)malloc((size_t)name_index_size * sizeof(int));
+    if (!name_index_slots) {
+        log_error("Failed to allocate stream identity name index");
+        free(reloaded_streams);
+        free(streams_snapshot);
+        rollback_transaction();
+        pthread_mutex_unlock(&stream_save_mutex);
+        return -1;
+    }
+    for (int i = 0; i < name_index_size; i++) name_index_slots[i] = -1;
+
+    for (int j = 0; j < reloaded_count; j++) {
+        int slot = stream_name_index_slot(reloaded_streams, name_index_slots,
+                                          name_index_size, reloaded_streams[j].name);
+        if (name_index_slots[slot] == -1) name_index_slots[slot] = j;
+    }
+
+    for (int i = 0; i < max_streams; i++) {
+        if (strlen(streams_snapshot[i].name) == 0) continue;
+
+        int slot = stream_name_index_slot(reloaded_streams, name_index_slots,
+                                          name_index_size, streams_snapshot[i].name);
+
+        bool found = false;
+        if (name_index_slots[slot] != -1) {
+            int idx = name_index_slots[slot];
+            if (strcmp(streams_snapshot[i].name, reloaded_streams[idx].name) == 0) {
+                streams_snapshot[i] = reloaded_streams[idx];
+                found = true;
+            }
+        }
+
+        if (!found) {
+            log_error("Failed to reload stable identity for stream: %s",
+                      streams_snapshot[i].name);
+            free(name_index_slots);
+            free(reloaded_streams);
+            free(streams_snapshot);
+            rollback_transaction();
+            pthread_mutex_unlock(&stream_save_mutex);
+            return -1;
+        }
+    }
+    free(name_index_slots);
+    free(reloaded_streams);
+
+    int table_size = 1;
+    while (table_size < (max_streams * 2)) table_size <<= 1;
+    int *hash_slots = (int *)malloc((size_t)table_size * sizeof(int));
+    if (!hash_slots) {
+        free(streams_snapshot);
+        log_error("Failed to allocate stream identity index");
+        rollback_transaction();
+        pthread_mutex_unlock(&stream_save_mutex);
+        return -1;
+    }
+    for (int i = 0; i < table_size; i++) hash_slots[i] = -1;
+
     // Commit transaction
     if (commit_transaction() != 0) {
         log_error("Failed to commit transaction for saving stream configurations");
         // Try to rollback, but don't check the result since we're already in an error state
+        free(hash_slots);
+        free(streams_snapshot);
         rollback_transaction();
+        pthread_mutex_unlock(&stream_save_mutex);
         return -1;
     }
-    
+
+    for (int i = 0; i < max_streams; i++) {
+        if (streams_snapshot[i].name[0] == '\0') continue;
+        int slot = stream_name_index_slot(streams_snapshot, hash_slots,
+                                          table_size, streams_snapshot[i].name);
+        if (slot >= 0 && hash_slots[slot] == -1) hash_slots[slot] = i;
+    }
+
+    pthread_mutex_lock(&mp4_faststart_mutex);
+    if (config->streams != initial_streams || config->max_streams != max_streams) {
+        pthread_mutex_unlock(&mp4_faststart_mutex);
+        free(hash_slots);
+        free(streams_snapshot);
+        log_warn("Stream destination changed after database save; stable identities will reload later");
+        pthread_mutex_unlock(&stream_save_mutex);
+        return saved;
+    }
+    for (int j = 0; j < max_streams; j++) {
+        if (config->streams[j].name[0] == '\0') continue;
+        int slot = stream_name_index_slot(streams_snapshot, hash_slots,
+                                          table_size, config->streams[j].name);
+        if (slot >= 0 && hash_slots[slot] != -1) {
+            int idx = hash_slots[slot];
+            safe_strcpy(config->streams[j].camera_uuid,
+                        streams_snapshot[idx].camera_uuid,
+                        sizeof(config->streams[j].camera_uuid), 0);
+            safe_strcpy(config->streams[j].location_uuid,
+                        streams_snapshot[idx].location_uuid,
+                        sizeof(config->streams[j].location_uuid), 0);
+        }
+    }
+    pthread_mutex_unlock(&mp4_faststart_mutex);
+
+    free(hash_slots);
+    free(streams_snapshot);
     log_info("Saved %d stream configurations to database", saved);
+    pthread_mutex_unlock(&stream_save_mutex);
     return saved;
 }
 
@@ -1486,54 +2075,99 @@ static char g_custom_config_path[MAX_PATH_LENGTH] = {0};
 static char g_loaded_config_path[MAX_PATH_LENGTH] = {0};
 
 // Function to set the custom config path
-// Validates the path to reject null bytes and path-traversal sequences before storing.
+// Validates the path length and rejects path-traversal parent components ("..") before storing.
 void set_custom_config_path(const char *path) {
     if (!path || path[0] == '\0') return;
 
-    // Reject paths containing null bytes embedded before the terminator
+    // Enforce maximum C-string length (strlen checks up to the first terminator)
     size_t provided_len = strlen(path);
     if (provided_len >= MAX_PATH_LENGTH) {
         log_warn("Custom config path too long, ignoring");
         return;
     }
 
-    // Reject path traversal sequences
-    if (strstr(path, "/../") != NULL ||
-        strstr(path, "/..") != NULL  ||
-        strncmp(path, "../", 3) == 0 ||
-        strcmp(path, "..") == 0) {
+    // Reject path traversal components ("..") exactly, not prefixes like "..data"
+    bool has_parent_component = false;
+    const char *component_start = path;
+    const char *p = path;
+    while (1) {
+        if (*p == '/' || *p == '\0') {
+            size_t comp_len = (size_t)(p - component_start);
+            if (comp_len == 2 && component_start[0] == '.' && component_start[1] == '.') {
+                has_parent_component = true;
+                break;
+            }
+
+            if (*p == '\0') break;
+            component_start = p + 1;
+        }
+        ++p;
+    }
+
+    if (has_parent_component) {
         log_warn("Custom config path contains path traversal sequence, ignoring: %s", path);
         return;
     }
 
+    pthread_mutex_lock(&config_load_mutex);
     safe_strcpy(g_custom_config_path, path, MAX_PATH_LENGTH, 0);
     log_info("Custom config path set to: %s", g_custom_config_path);
+    pthread_mutex_unlock(&config_load_mutex);
 }
 
-// Function to get the custom config path
+// Return a thread-local snapshot so callers never observe a concurrent update.
 const char* get_custom_config_path(void) {
-    return g_custom_config_path[0] != '\0' ? g_custom_config_path : NULL;
+    static _Thread_local char snapshot[MAX_PATH_LENGTH];
+    pthread_mutex_lock(&config_load_mutex);
+    safe_strcpy(snapshot, g_custom_config_path, sizeof(snapshot), 0);
+    pthread_mutex_unlock(&config_load_mutex);
+    return snapshot[0] ? snapshot : NULL;
 }
 
-// Function to get the actual loaded config path
+// Return a thread-local snapshot so callers never observe a concurrent reload.
 const char* get_loaded_config_path(void) {
-    return g_loaded_config_path[0] != '\0' ? g_loaded_config_path : NULL;
+    static _Thread_local char snapshot[MAX_PATH_LENGTH];
+    pthread_mutex_lock(&config_load_mutex);
+    safe_strcpy(snapshot, g_loaded_config_path, sizeof(snapshot), 0);
+    pthread_mutex_unlock(&config_load_mutex);
+    return snapshot[0] ? snapshot : NULL;
 }
 
 // Function to set the loaded config path
 static void set_loaded_config_path(const char *path) {
-    if (path && path[0] != '\0') {
-        safe_strcpy(g_loaded_config_path, path, MAX_PATH_LENGTH, 0);
-        log_info("Loaded config path set to: %s", g_loaded_config_path);
+    if (!path || path[0] == '\0') return;
+
+    // Prevent silent truncation of resolved paths that exceed storage capacity.
+    size_t len = strnlen(path, MAX_PATH_LENGTH);
+    if (len >= MAX_PATH_LENGTH) {
+        log_warn("Loaded config path too long, ignoring");
+        return;
     }
+
+    safe_strcpy(g_loaded_config_path, path, MAX_PATH_LENGTH, 0);
+    log_info("Loaded config path set to: %s", g_loaded_config_path);
 }
 
-// Load configuration
-int load_config(config_t *config) {
+// Load configuration into a private destination. The public wrapper publishes
+// it only after every parse, validation, and directory check succeeds.
+static int load_config_into(config_t *config) {
     if (!config) return -1;
+
+    // Reset loaded-path tracking for this load attempt.
+    // It will be set again only if a config file is successfully loaded.
+    g_loaded_config_path[0] = '\0';
+
+    bool ini_present[ENV_MAPPING_COUNT] = {false};
     
     // Load default configuration
     load_default_config(config);
+
+    // Fail fast if defaults could not initialize required stream state.
+    // This prevents continuing with a partially initialized config.
+    if (config->streams == NULL || config->max_streams <= 0) {
+        log_error("Failed to initialize default stream configuration");
+        return -1;
+    }
     
     int loaded = 0;
     
@@ -1547,15 +2181,18 @@ int load_config(config_t *config) {
             if (!canon_path) {
                 log_error("Failed to resolve config path '%s': %s",
                           g_custom_config_path, strerror(errno));
-            } else if (load_config_from_file(canon_path, config) == 0) {
+                return -1;
+            } else if (load_config_from_file(canon_path, config, ini_present) == 0) {
                 log_info("Loaded configuration from custom path: %s", canon_path);
                 set_loaded_config_path(canon_path);
                 loaded = 1;
             } else {
                 log_error("Failed to load configuration from custom path: %s", canon_path);
+                return -1;
             }
         } else {
             log_error("Custom config file not accessible: %s", g_custom_config_path);
+            return -1;
         }
     }
     
@@ -1571,11 +2208,22 @@ int load_config(config_t *config) {
 
         for (int i = 0; config_paths[i] != NULL && !loaded; i++) {
             if (access(config_paths[i], R_OK) == 0) {
-                if (load_config_from_file(config_paths[i], config) == 0) {
-                    log_info("Loaded configuration from %s", config_paths[i]);
-                    set_loaded_config_path(config_paths[i]);
+                char resolved_default_path[PATH_MAX];
+                const char *canon_default_path = realpath(config_paths[i], resolved_default_path);
+                if (!canon_default_path) {
+                    log_error("Failed to resolve config path '%s': %s",
+                              config_paths[i], strerror(errno));
+                    continue;
+                }
+
+                if (load_config_from_file(canon_default_path, config, ini_present) == 0) {
+                    log_info("Loaded configuration from %s", canon_default_path);
+                    set_loaded_config_path(canon_default_path);
                     loaded = 1;
                     break;
+                } else {
+                    log_error("Failed to load configuration from %s", canon_default_path);
+                    return -1;
                 }
             }
         }
@@ -1588,13 +2236,21 @@ int load_config(config_t *config) {
     // Apply environment variable overrides
     // This allows LIGHTNVR_ prefixed env vars to set config values
     // that are not already set in the config file (useful for container deployments)
-    apply_env_overrides(config);
+    pthread_mutex_lock(&mp4_faststart_mutex);
+    apply_env_overrides(config, ini_present);
 
-    // Set default web root if not specified
-    if (strlen(config->web_root) == 0) {
-        // Set a default web root path
-        safe_strcpy(config->web_root, "/var/www/lightnvr", sizeof(config->web_root), 0);  // or another appropriate default
+    // Set the web root default before validation checks required paths.
+    if (config->web_root[0] == '\0') {
+        safe_strcpy(config->web_root, "/var/www/lightnvr", sizeof(config->web_root), 0);
     }
+
+    // Validate configuration while holding the same mutex used by config snapshots/readers
+    if (validate_config(config) != 0) {
+        log_error("Invalid configuration");
+        pthread_mutex_unlock(&mp4_faststart_mutex);
+        return -1;
+    }
+    pthread_mutex_unlock(&mp4_faststart_mutex);
 
     // Add logging to debug
     log_info("Using web root: %s", config->web_root);
@@ -1606,12 +2262,6 @@ int load_config(config_t *config) {
         // Possibly create it or use a fallback
     }
     
-    // Validate configuration
-    if (validate_config(config) != 0) {
-        log_error("Invalid configuration");
-        return -1;
-    }
-    
     // Ensure directories exist
     if (ensure_directories(config) != 0) {
         log_error("Failed to create required directories");
@@ -1621,20 +2271,281 @@ int load_config(config_t *config) {
     return 0;
 }
 
+int load_config(config_t *config) {
+    if (!config) return -1;
+
+    pthread_mutex_lock(&config_load_mutex);
+
+    config_t original;
+    stream_config_t *original_streams = NULL;
+    pthread_mutex_lock(&mp4_faststart_mutex);
+    memcpy(&original, config, sizeof(original));
+    if (config->streams) {
+        if (config->max_streams <= 0 || config->max_streams > MAX_STREAMS ||
+            (size_t)config->max_streams > SIZE_MAX / sizeof(*original_streams)) {
+            pthread_mutex_unlock(&mp4_faststart_mutex);
+            pthread_mutex_unlock(&config_load_mutex);
+            return -1;
+        }
+        size_t bytes = (size_t)config->max_streams * sizeof(*original_streams);
+        original_streams = malloc(bytes);
+        if (!original_streams) {
+            pthread_mutex_unlock(&mp4_faststart_mutex);
+            pthread_mutex_unlock(&config_load_mutex);
+            return -1;
+        }
+        memcpy(original_streams, config->streams, bytes);
+    }
+    pthread_mutex_unlock(&mp4_faststart_mutex);
+
+    char previous_loaded_path[MAX_PATH_LENGTH];
+    safe_strcpy(previous_loaded_path, g_loaded_config_path,
+                sizeof(previous_loaded_path), 0);
+    config_t next_config = {0};
+    int result = load_config_into(&next_config);
+    if (result == 0) {
+        pthread_mutex_lock(&mp4_faststart_mutex);
+        bool changed = memcmp(config, &original, sizeof(original)) != 0;
+        if (!changed && original_streams) {
+            changed = memcmp(config->streams, original_streams,
+                             (size_t)original.max_streams * sizeof(*original_streams)) != 0;
+        }
+        if (!changed) {
+            if (config->streams && next_config.streams &&
+                config->max_streams == next_config.max_streams) {
+                stream_config_t *preserved_streams = config->streams;
+                memcpy(preserved_streams, next_config.streams,
+                       (size_t)next_config.max_streams * sizeof(*preserved_streams));
+                *config = next_config;
+                config->streams = preserved_streams;
+            } else {
+                stream_config_t *old_streams = config->streams;
+                *config = next_config;
+                next_config.streams = NULL;
+                free(old_streams);
+            }
+        } else {
+            result = -1;
+        }
+        pthread_mutex_unlock(&mp4_faststart_mutex);
+    }
+    if (result != 0) {
+        safe_strcpy(g_loaded_config_path, previous_loaded_path,
+                    sizeof(g_loaded_config_path), 0);
+    }
+    free(next_config.streams);
+    free(original_streams);
+    pthread_mutex_unlock(&config_load_mutex);
+    return result;
+}
+
+static int copy_config_fd(int source_fd, int destination_fd) {
+    if (ftruncate(destination_fd, 0) != 0) return -1;
+    char buffer[16384];
+    off_t offset = 0;
+    for (;;) {
+        ssize_t count = pread(source_fd, buffer, sizeof(buffer), offset);
+        if (count < 0 && errno == EINTR) continue;
+        if (count < 0) return -1;
+        if (count == 0) break;
+        ssize_t written = 0;
+        while (written < count) {
+            ssize_t n = pwrite(destination_fd, buffer + written,
+                               (size_t)(count - written), offset + written);
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) return -1;
+            written += n;
+        }
+        offset += count;
+    }
+    return fsync(destination_fd);
+}
+
+/* Bind mounts and read-only parent directories cannot accept rename. Keep a
+ * private, synced backup until the in-place copy has completed or recovered. */
+
+/* Closing any descriptor for the same file can release process-scoped fcntl
+ * locks. Serialize every close of the original with in-place publication. */
+static void close_original_config_fd(int fd) {
+    if (fd < 0) return;
+    pthread_mutex_lock(&config_in_place_mutex);
+    close(fd);
+    pthread_mutex_unlock(&config_in_place_mutex);
+}
+
+/* Caller holds config_in_place_mutex across target revalidation and publish. */
+static int publish_config_in_place_locked(int dir_fd, const char *filename,
+                                   const struct stat *original_stat,
+                                   int original_fd, int staged_fd) {
+    if (original_fd < 0 || !original_stat) return -1;
+
+    struct flock lock = {
+        .l_type = F_WRLCK,
+        .l_whence = SEEK_SET,
+        .l_start = 0,
+        .l_len = 0
+    };
+    if (fcntl(original_fd, F_SETLKW, &lock) != 0) {
+        return -1;
+    }
+
+    int read_fd = openat(dir_fd, filename,
+                         O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    struct stat current;
+    if (read_fd < 0 || fstat(read_fd, &current) != 0 ||
+        !S_ISREG(current.st_mode) ||
+        current.st_dev != original_stat->st_dev ||
+        current.st_ino != original_stat->st_ino || current.st_nlink != 1) {
+        if (read_fd >= 0) close(read_fd);
+        lock.l_type = F_UNLCK;
+        (void)fcntl(original_fd, F_SETLK, &lock);
+        return -1;
+    }
+    char backup_path[] = "/tmp/lightnvr-config-backup-XXXXXX";
+#if defined(__linux__)
+    int backup_fd = mkostemp(backup_path, O_CLOEXEC);
+#else
+    int backup_fd = mkstemp(backup_path);
+    if (backup_fd >= 0) {
+        int fd_flags = fcntl(backup_fd, F_GETFD);
+        if (fd_flags < 0 || fcntl(backup_fd, F_SETFD, fd_flags | FD_CLOEXEC) != 0) {
+            close(backup_fd);
+            unlink(backup_path);
+            backup_fd = -1;
+        }
+    }
+#endif
+    if (backup_fd < 0) {
+        close(read_fd);
+        lock.l_type = F_UNLCK;
+        (void)fcntl(original_fd, F_SETLK, &lock);
+        return -1;
+    }
+    int result = copy_config_fd(read_fd, backup_fd);
+    if (result != 0) {
+        close(read_fd);
+        close(backup_fd);
+        unlink(backup_path);
+        lock.l_type = F_UNLCK;
+        (void)fcntl(original_fd, F_SETLK, &lock);
+        return -1;
+    }
+    result = copy_config_fd(staged_fd, original_fd);
+    if (result != 0) {
+        if (copy_config_fd(backup_fd, original_fd) != 0) {
+            log_error("Could not restore config; private backup retained at %s", backup_path);
+            close(read_fd);
+            close(backup_fd);
+            lock.l_type = F_UNLCK;
+            (void)fcntl(original_fd, F_SETLK, &lock);
+            return -1;
+        }
+    }
+    close(read_fd);
+    close(backup_fd);
+    unlink(backup_path);
+    lock.l_type = F_UNLCK;
+    (void)fcntl(original_fd, F_SETLK, &lock);
+    return result;
+}
+
 // Save configuration to file in INI format
-int save_config(const config_t *config, const char *path) {
+static int save_config_snapshot(const config_t *config, const char *path) {
     if (!config) {
         log_error("Invalid config parameter for save_config: config=%p", config);
         return -1;
     }
+    struct {
+        const char *name;
+        const char *value;
+        size_t capacity;
+    } validated_fields[] = {
+        {"turn_username", config->turn_username, sizeof(config->turn_username)},
+        {"turn_password", config->turn_password, sizeof(config->turn_password)},
+        {"mqtt_username", config->mqtt_username, sizeof(config->mqtt_username)},
+        {"mqtt_password", config->mqtt_password, sizeof(config->mqtt_password)},
+        {"mqtt_client_id", config->mqtt_client_id, sizeof(config->mqtt_client_id)},
+        {"mqtt_topic_prefix", config->mqtt_topic_prefix, sizeof(config->mqtt_topic_prefix)},
+        {"mqtt_broker_host", config->mqtt_broker_host, sizeof(config->mqtt_broker_host)},
+        {"turn_server_url", config->turn_server_url, sizeof(config->turn_server_url)},
+        {"mqtt_ha_discovery_prefix", config->mqtt_ha_discovery_prefix, sizeof(config->mqtt_ha_discovery_prefix)},
+        {"db_post_backup_script", config->db_post_backup_script, sizeof(config->db_post_backup_script)},
+        {"web_username", config->web_username, sizeof(config->web_username)},
+        {"api_detection_detector_name", config->api_detection_detector_name,
+         sizeof(config->api_detection_detector_name)},
+        {"health.profile", config->health.profile, sizeof(config->health.profile)},
+        {"health.hardware_provider", config->health.hardware_provider, sizeof(config->health.hardware_provider)},
+        {"api_detection_backend", config->api_detection_backend, sizeof(config->api_detection_backend)},
+        {"api_detection_format", config->api_detection_format, sizeof(config->api_detection_format)},
+        {"detection_engine.delegate", config->detection_engine.delegate, sizeof(config->detection_engine.delegate)},
+        {"mp4_directory_format", config->mp4_directory_format, sizeof(config->mp4_directory_format)},
+        {"default_playback_transport", config->default_playback_transport, sizeof(config->default_playback_transport)},
+        {"pid_file", config->pid_file, sizeof(config->pid_file)},
+        {"log_file", config->log_file, sizeof(config->log_file)},
+        {"syslog_ident", config->syslog_ident, sizeof(config->syslog_ident)},
+        {"storage_path", config->storage_path, sizeof(config->storage_path)},
+        {"storage_path_hls", config->storage_path_hls, sizeof(config->storage_path_hls)},
+        {"mp4_storage_path", config->mp4_storage_path, sizeof(config->mp4_storage_path)},
+        {"swap_file", config->swap_file, sizeof(config->swap_file)},
+        {"hw_accel_device", config->hw_accel_device, sizeof(config->hw_accel_device)},
+        {"db_path", config->db_path, sizeof(config->db_path)},
+        {"web_root", config->web_root, sizeof(config->web_root)},
+        {"web_bind_ip", config->web_bind_ip, sizeof(config->web_bind_ip)},
+        {"web_ssl_cert_path", config->web_ssl_cert_path, sizeof(config->web_ssl_cert_path)},
+        {"web_ssl_key_path", config->web_ssl_key_path, sizeof(config->web_ssl_key_path)},
+        {"models_path", config->models_path, sizeof(config->models_path)},
+        {"trusted_proxy_cidrs", config->trusted_proxy_cidrs, sizeof(config->trusted_proxy_cidrs)},
+        {"api_detection_url", config->api_detection_url, sizeof(config->api_detection_url)},
+        {"go2rtc_config_dir", config->go2rtc_config_dir, sizeof(config->go2rtc_config_dir)},
+        {"go2rtc_binary_path", config->go2rtc_binary_path, sizeof(config->go2rtc_binary_path)},
+        {"go2rtc_stun_server", config->go2rtc_stun_server, sizeof(config->go2rtc_stun_server)},
+        {"go2rtc_external_ip", config->go2rtc_external_ip, sizeof(config->go2rtc_external_ip)},
+        {"go2rtc_ice_servers", config->go2rtc_ice_servers, sizeof(config->go2rtc_ice_servers)},
+        {"onvif_discovery_network", config->onvif_discovery_network,
+         sizeof(config->onvif_discovery_network)},
+    };
+
+    for (size_t i = 0; i < sizeof(validated_fields) / sizeof(validated_fields[0]); ++i) {
+        if (contains_unsupported_ini_credential_chars(validated_fields[i].value,
+                                                      validated_fields[i].capacity)) {
+            log_error("Configuration field '%s' contains unsupported INI characters or boundary whitespace; refusing to save",
+                      validated_fields[i].name);
+            return -1;
+        }
+    }
     
     // If no path is specified, try tracked paths then well-known defaults
-    const char *save_path = path;
-    if (!save_path || save_path[0] == '\0') {
-        save_path = get_loaded_config_path();
-        if (!save_path) {
-            save_path = get_custom_config_path();
+    char save_path_buf[PATH_MAX];
+    const char *save_path = NULL;
+    if (path && path[0] != '\0') {
+        if (snprintf(save_path_buf, sizeof(save_path_buf), "%s", path) >= (int)sizeof(save_path_buf)) {
+            log_error("Specified save path is too long");
+            return -1;
         }
+        save_path = save_path_buf;
+    } else {
+        pthread_mutex_lock(&config_load_mutex);
+        const char *loaded_path = g_loaded_config_path[0] ? g_loaded_config_path : NULL;
+        if (loaded_path && loaded_path[0] != '\0') {
+            if (snprintf(save_path_buf, sizeof(save_path_buf), "%s", loaded_path) >= (int)sizeof(save_path_buf)) {
+                pthread_mutex_unlock(&config_load_mutex);
+                log_error("Loaded config path is too long");
+                return -1;
+            }
+            save_path = save_path_buf;
+        } else {
+            const char *custom_path = g_custom_config_path[0] ? g_custom_config_path : NULL;
+            if (custom_path && custom_path[0] != '\0') {
+                if (snprintf(save_path_buf, sizeof(save_path_buf), "%s", custom_path) >= (int)sizeof(save_path_buf)) {
+                    pthread_mutex_unlock(&config_load_mutex);
+                    log_error("Custom config path is too long");
+                    return -1;
+                }
+                save_path = save_path_buf;
+            }
+        }
+        pthread_mutex_unlock(&config_load_mutex);
+
         if (!save_path) {
             // Fall back to well-known default locations (writable check)
             static const char *defaults[] = {
@@ -1658,6 +2569,10 @@ int save_config(const config_t *config, const char *path) {
     }
     
     log_info("Attempting to save configuration to %s", save_path);
+    if (strnlen(save_path, MAX_PATH_LENGTH) == MAX_PATH_LENGTH) {
+        log_error("Config path exceeds the supported length");
+        return -1;
+    }
     
     // Check if directory exists and is writable
     char dir_path[MAX_PATH_LENGTH];
@@ -1666,7 +2581,12 @@ int save_config(const config_t *config, const char *path) {
     // Get directory part
     char *last_slash = strrchr(dir_path, '/');
     if (last_slash) {
-        *last_slash = '\0'; // Truncate at last slash to get directory
+        if (last_slash == dir_path) {
+            // Root-level destination like "/lightnvr.ini" -> directory is "/"
+            dir_path[1] = '\0';
+        } else {
+            *last_slash = '\0'; // Truncate at last slash to get directory
+        }
         
         // Check if directory exists
         struct stat st;
@@ -1680,10 +2600,22 @@ int save_config(const config_t *config, const char *path) {
             log_error("Path %s exists but is not a directory", dir_path);
             return -1;
         }
-        
-        // Check if directory is writable
-        if (access(dir_path, W_OK) != 0) {
-            log_error("Directory %s is not writable: %s", dir_path, strerror(errno));
+
+        // Only require directory write permission when a new file may need to be created.
+        // Updating an existing writable file in place does not require writable parent dir.
+        struct stat file_st;
+        if (stat(save_path, &file_st) == 0) {
+            if (!S_ISREG(file_st.st_mode)) {
+                log_error("Path %s exists but is not a regular file", save_path);
+                return -1;
+            }
+        } else if (errno == ENOENT) {
+            if (access(dir_path, W_OK) != 0) {
+                log_error("Directory %s is not writable: %s", dir_path, strerror(errno));
+                return -1;
+            }
+        } else {
+            log_error("Failed to inspect %s: %s", save_path, strerror(errno));
             return -1;
         }
     }
@@ -1699,17 +2631,26 @@ int save_config(const config_t *config, const char *path) {
         safe_strcpy(tmp, save_path, MAX_PATH_LENGTH, 0);
 
         const char *fname;
+        char fname_buf[MAX_PATH_LENGTH];
 
         char *sl = strrchr(tmp, '/');
         if (sl) {
-            fname = sl + 1;
-            *sl = '\0'; /* tmp is now the directory portion */
+            safe_strcpy(fname_buf, sl + 1, MAX_PATH_LENGTH, 0);
+            fname = fname_buf;
+            if (sl == tmp) {
+                /* Root-level path, e.g. "/lightnvr.ini": keep directory as "/" */
+                tmp[0] = '/';
+                tmp[1] = '\0';
+            } else {
+                *sl = '\0'; /* tmp is now the directory portion */
+            }
             if (realpath(tmp, resolved_dir) == NULL) {
                 log_error("Cannot resolve config directory '%s': %s", tmp, strerror(errno));
                 return -1;
             }
         } else {
-            fname = tmp;
+            safe_strcpy(fname_buf, tmp, MAX_PATH_LENGTH, 0);
+            fname = fname_buf;
             /* No directory separator — resolve CWD as the directory. */
             char cwd[PATH_MAX];
             if (getcwd(cwd, sizeof(cwd)) == NULL ||
@@ -1721,20 +2662,27 @@ int save_config(const config_t *config, const char *path) {
 
         /* Validate the filename component: reject empty names, names
          * containing '/' (shouldn't happen after the split above, but
-         * defence-in-depth), the special names ".." / "." which would escape
-         * the resolved directory, and names that don't end with ".ini" to
-         * prevent overwriting arbitrary files. */
+         * defence-in-depth), and the special names ".." / "." which would
+         * escape the resolved directory. */
         if (fname[0] == '\0' || strchr(fname, '/') != NULL ||
             strcmp(fname, "..") == 0 || strcmp(fname, ".") == 0) {
             log_error("Invalid config filename: '%s'", fname);
             return -1;
         }
 
-        /* Allowlist: only permit config files ending in ".ini". */
+        /* Explicit new destinations must use the config extension. A path
+         * already selected by the loader or CLI may have another suffix. */
         size_t fname_len = strlen(fname);
         if (fname_len < 4 || strcmp(fname + fname_len - 4, ".ini") != 0) {
-            log_error("Config filename must end with .ini: '%s'", fname);
-            return -1;
+            pthread_mutex_lock(&config_load_mutex);
+            bool tracked_path =
+                (g_loaded_config_path[0] && strcmp(save_path, g_loaded_config_path) == 0) ||
+                (g_custom_config_path[0] && strcmp(save_path, g_custom_config_path) == 0);
+            pthread_mutex_unlock(&config_load_mutex);
+            if (!tracked_path) {
+                log_error("Config filename must end with .ini or match the tracked config path: '%s'", fname);
+                return -1;
+            }
         }
 
         int n = snprintf(canonical_save_path, sizeof(canonical_save_path),
@@ -1764,60 +2712,121 @@ int save_config(const config_t *config, const char *path) {
         return -1;
     }
 
-    int config_fd = openat(dir_fd, validated_filename,
-                           O_WRONLY | O_CREAT | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK,
-                           0600);
-    if (config_fd < 0) {
-        log_error("Could not open config file for writing: %s (error: %s)", canonical_save_path, strerror(errno));
-        close(dir_fd);
-        return -1;
-    }
-
-    struct stat config_stat;
-    if (fstat(config_fd, &config_stat) != 0) {
-        log_error("Could not stat config file after opening: %s (error: %s)", canonical_save_path, strerror(errno));
-        close(config_fd);
-        close(dir_fd);
-        return -1;
-    }
-    if (!S_ISREG(config_stat.st_mode) || config_stat.st_nlink != 1) {
-        log_error("Config save target must be a regular file with one link: %s", canonical_save_path);
-        close(config_fd);
-        close(dir_fd);
-        return -1;
-    }
-
-    /* A legacy root-owned, group-writable config can be written by a non-root
-     * service but cannot be chmod'd by it. Publish a private replacement in the
-     * writable directory in that case; never write secrets to the broad-mode
-     * original. Keep in-place saves for owned files (including bind mounts). */
-    char replacement_name[96] = {0};
-    if (fchmod(config_fd, 0600) != 0) {
-        int mode_error = errno;
-        close(config_fd);
-        config_fd = -1;
-        if (mode_error == EPERM) {
-            static atomic_uint replacement_sequence = 0;
-            for (int attempt = 0; attempt < 100; attempt++) {
-                snprintf(replacement_name, sizeof(replacement_name),
-                         ".lightnvr-config-%ld-%u.tmp", (long)getpid(),
-                         atomic_fetch_add(&replacement_sequence, 1));
-                config_fd = openat(dir_fd, replacement_name,
-                    O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
-                if (config_fd >= 0 || errno != EEXIST) break;
+    int original_fd = openat(dir_fd, validated_filename,
+                             O_RDONLY | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+    bool target_exists = original_fd >= 0;
+    struct stat config_stat = {0};
+    if (!target_exists) {
+        if (errno == ENOENT) {
+            /* Target does not yet exist; creation path below will handle it. */
+        } else if (errno == EACCES || errno == EPERM) {
+            /* Cannot open for inspection (for example legacy root-owned 0600), but
+             * we may still be allowed to replace the directory entry atomically.
+             * Validate metadata without following symlinks. */
+            if (fstatat(dir_fd, validated_filename, &config_stat, AT_SYMLINK_NOFOLLOW) != 0) {
+                log_error("Could not stat config file for inspection: %s", strerror(errno));
+                close(dir_fd);
+                return -1;
             }
-        }
-        if (config_fd < 0) {
-            log_error("Could not prepare private config replacement: %s", strerror(errno));
+            if (!S_ISREG(config_stat.st_mode) || config_stat.st_nlink != 1) {
+                log_error("Config save target must be a regular file with one link: %s", canonical_save_path);
+                close(dir_fd);
+                return -1;
+            }
+            target_exists = true;
+            original_fd = -1;
+        } else {
+            log_error("Could not open config file for inspection: %s", strerror(errno));
             close(dir_fd);
             return -1;
         }
     }
-    if ((replacement_name[0] && fchmod(config_fd, 0600) != 0) ||
-        ftruncate(config_fd, 0) != 0) {
+    if (target_exists && original_fd >= 0) {
+        if (fstat(original_fd, &config_stat) != 0 ||
+            !S_ISREG(config_stat.st_mode) || config_stat.st_nlink != 1) {
+            log_error("Config save target must be a regular file with one link: %s", canonical_save_path);
+            close_original_config_fd(original_fd);
+            close(dir_fd);
+            return -1;
+        }
+        close_original_config_fd(original_fd);
+        original_fd = openat(dir_fd, validated_filename,
+                             O_RDWR | O_NOFOLLOW | O_CLOEXEC | O_NONBLOCK);
+        if (original_fd >= 0) {
+            struct stat reopened_stat;
+            if (fstat(original_fd, &reopened_stat) != 0 ||
+                !S_ISREG(reopened_stat.st_mode) || reopened_stat.st_nlink != 1 ||
+                reopened_stat.st_dev != config_stat.st_dev ||
+                reopened_stat.st_ino != config_stat.st_ino) {
+                log_error("Config save target changed before reopening: %s", canonical_save_path);
+                close_original_config_fd(original_fd);
+                close(dir_fd);
+                return -1;
+            }
+            if (fchmod(original_fd, 0600) != 0) {
+                if (errno != EPERM) {
+                    log_error("Could not restrict config file: %s", strerror(errno));
+                    close_original_config_fd(original_fd);
+                    close(dir_fd);
+                    return -1;
+                }
+                /* A legacy root-owned file can only be replaced, not rewritten. */
+                close_original_config_fd(original_fd);
+                original_fd = -1;
+            }
+        } else if (errno == EACCES || errno == EPERM) {
+            /* Exists but not writable: allow replacement path when directory permits it. */
+            original_fd = -1;
+        } else {
+            log_error("Could not open config file for writing: %s", strerror(errno));
+            close(dir_fd);
+            return -1;
+        }
+    }
+
+    char replacement_name[96] = {0};
+    char external_staging_path[] = "/tmp/lightnvr-config-stage-XXXXXX";
+    bool external_staging = false;
+    static atomic_uint replacement_sequence = 0;
+    int config_fd = -1;
+    for (int attempt = 0; attempt < 100; attempt++) {
+        snprintf(replacement_name, sizeof(replacement_name),
+                 ".lightnvr-config-%ld-%u.tmp", (long)getpid(),
+                 atomic_fetch_add(&replacement_sequence, 1));
+        config_fd = openat(dir_fd, replacement_name,
+            O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
+        if (config_fd >= 0 || errno != EEXIST) break;
+    }
+    if (config_fd < 0 && original_fd >= 0 &&
+        (errno == EACCES || errno == EROFS)) {
+        /* A writable existing file may live in an unwritable directory. */
+#if defined(__GLIBC__) || defined(__linux__)
+        config_fd = mkostemp(external_staging_path, O_CLOEXEC);
+#else
+        config_fd = mkstemp(external_staging_path);
+        if (config_fd >= 0) {
+            int fd_flags = fcntl(config_fd, F_GETFD);
+            if (fd_flags < 0 || fcntl(config_fd, F_SETFD, fd_flags | FD_CLOEXEC) != 0) {
+                close(config_fd);
+                unlink(external_staging_path);
+                config_fd = -1;
+            }
+        }
+#endif
+        if (config_fd >= 0) external_staging = true;
+    }
+    if (config_fd < 0) {
+        log_error("Could not prepare private config staging file: %s", strerror(errno));
+        close_original_config_fd(original_fd);
+        close(dir_fd);
+        return -1;
+    }
+    if (fchmod(config_fd, 0600) != 0) {
         log_error("Could not prepare private config file: %s", strerror(errno));
         close(config_fd);
-        if (replacement_name[0]) unlinkat(dir_fd, replacement_name, 0);
+        if (external_staging) unlink(external_staging_path);
+        else unlinkat(dir_fd, replacement_name, 0);
+        close_original_config_fd(original_fd);
         close(dir_fd);
         return -1;
     }
@@ -1826,7 +2835,9 @@ int save_config(const config_t *config, const char *path) {
     if (!file) {
         log_error("Could not open config file for writing: %s (error: %s)", canonical_save_path, strerror(errno));
         close(config_fd);
-        if (replacement_name[0]) unlinkat(dir_fd, replacement_name, 0);
+        if (external_staging) unlink(external_staging_path);
+        else unlinkat(dir_fd, replacement_name, 0);
+        close_original_config_fd(original_fd);
         close(dir_fd);
         return -1;
     }
@@ -1842,8 +2853,9 @@ int save_config(const config_t *config, const char *path) {
     fprintf(file, "syslog_enabled = %s\n", config->syslog_enabled ? "true" : "false");
     fprintf(file, "syslog_ident = %s\n", config->syslog_ident);
 
-    // Convert facility number to name for readability
-    const char *facility_name = "LOG_USER";
+    // Convert facility number to name for readability.
+    // Preserve values not explicitly mapped here by writing them numerically.
+    const char *facility_name = NULL;
     switch (config->syslog_facility) {
         case LOG_USER: facility_name = "LOG_USER"; break;
         case LOG_DAEMON: facility_name = "LOG_DAEMON"; break;
@@ -1855,9 +2867,14 @@ int save_config(const config_t *config, const char *path) {
         case LOG_LOCAL5: facility_name = "LOG_LOCAL5"; break;
         case LOG_LOCAL6: facility_name = "LOG_LOCAL6"; break;
         case LOG_LOCAL7: facility_name = "LOG_LOCAL7"; break;
-        default: /* facility_name already set to "LOG_USER" above */ break;
+        default: break;
     }
-    fprintf(file, "syslog_facility = %s  ; Syslog facility for system logging\n\n", facility_name);
+    if (facility_name) {
+        fprintf(file, "syslog_facility = %s  ; Syslog facility for system logging\n\n", facility_name);
+    } else {
+        fprintf(file, "syslog_facility = %d  ; Syslog facility for system logging\n\n",
+                config->syslog_facility);
+    }
 
     // Structured condition overrides intentionally are not written here; they
     // are one canonical, bounded system_settings value.
@@ -1897,9 +2914,9 @@ int save_config(const config_t *config, const char *path) {
             config_get_mp4_faststart(config) ? "true" : "false");
     fprintf(file, "min_free_pct = %d  ; keep at least this %% of the volume free (0 disables capacity cap)\n",
             config->storage_min_free_pct);
-    fprintf(file, "pressure_warning_pct = %.1f\n", config->storage_pressure_warning_pct);
-    fprintf(file, "pressure_critical_pct = %.1f\n", config->storage_pressure_critical_pct);
-    fprintf(file, "pressure_emergency_pct = %.1f\n\n", config->storage_pressure_emergency_pct);
+    fprintf(file, "pressure_warning_pct = %.17g\n", config->storage_pressure_warning_pct);
+    fprintf(file, "pressure_critical_pct = %.17g\n", config->storage_pressure_critical_pct);
+    fprintf(file, "pressure_emergency_pct = %.17g\n\n", config->storage_pressure_emergency_pct);
 
     // Write MP4 recording settings
     fprintf(file, "; New recording format options\n");
@@ -1963,19 +2980,29 @@ int save_config(const config_t *config, const char *path) {
     fprintf(file, "backup_verify = %s  ; Post-copy backup verification: full (default), quick, or off\n",
             config->db_backup_verify == DB_BACKUP_VERIFY_OFF ? "off" :
             config->db_backup_verify == DB_BACKUP_VERIFY_QUICK ? "quick" : "full");
-    fprintf(file, "post_backup_script = %s  ; Optional absolute path to executable hook\n\n",
-            config->db_post_backup_script);
+    fprintf(file, "; Optional absolute path to executable hook\n");
+    fprintf(file, "post_backup_script = %s\n\n", config->db_post_backup_script);
     
     // Write web server settings
     fprintf(file, "[web]\n");
     fprintf(file, "web_thread_pool_size = %d  ; libuv UV_THREADPOOL_SIZE (default: 2x CPU cores; requires restart)\n", config->web_thread_pool_size);
+    fprintf(file, "web_compression_enabled = %s\n", config->web_compression_enabled ? "true" : "false");
+    fprintf(file, "web_use_minified_assets = %s\n", config->web_use_minified_assets ? "true" : "false");
+    fprintf(file, "web_cache_max_age_html = %d\n", config->web_cache_max_age_html);
+    fprintf(file, "web_cache_max_age_css = %d\n", config->web_cache_max_age_css);
+    fprintf(file, "web_cache_max_age_js = %d\n", config->web_cache_max_age_js);
+    fprintf(file, "web_cache_max_age_images = %d\n", config->web_cache_max_age_images);
+    fprintf(file, "web_cache_max_age_fonts = %d\n", config->web_cache_max_age_fonts);
+    fprintf(file, "web_cache_max_age_default = %d\n", config->web_cache_max_age_default);
     fprintf(file, "port = %d\n", config->web_port);
     fprintf(file, "bind_ip = %s\n", config->web_bind_ip);
     fprintf(file, "root = %s\n", config->web_root);
     fprintf(file, "ssl_enabled = %s  ; Serve HTTPS directly (needs a build with -DENABLE_SSL=ON)\n",
             config->web_ssl_enabled ? "true" : "false");
-    fprintf(file, "ssl_cert_path = %s  ; PEM certificate chain, leaf first\n", config->web_ssl_cert_path);
-    fprintf(file, "ssl_key_path = %s  ; PEM private key (unencrypted)\n", config->web_ssl_key_path);
+    fprintf(file, "; PEM certificate chain, leaf first\n");
+    fprintf(file, "ssl_cert_path = %s\n", config->web_ssl_cert_path);
+    fprintf(file, "; PEM private key (unencrypted)\n");
+    fprintf(file, "ssl_key_path = %s\n", config->web_ssl_key_path);
     fprintf(file, "auth_enabled = %s\n", config->web_auth_enabled ? "true" : "false");
     fprintf(file, "username = %s\n", config->web_username);
     // Note: web_password is no longer saved to config - user passwords are managed in the database
@@ -1989,7 +3016,11 @@ int save_config(const config_t *config, const char *path) {
     fprintf(file, "auth_timeout_hours = %d  ; Session idle timeout in hours (default: 24)\n", config->auth_timeout_hours);
     fprintf(file, "auth_absolute_timeout_hours = %d  ; Absolute session lifetime in hours (default: 168)\n", config->auth_absolute_timeout_hours);
     fprintf(file, "trusted_device_days = %d  ; Remember trusted device for N days (0 disables, default: 30)\n", config->trusted_device_days);
-    fprintf(file, "trusted_proxy_cidrs = %s  ; Trusted reverse-proxy CIDRs for X-Forwarded-For (blank disables trust)\n", config->trusted_proxy_cidrs);
+    fprintf(file, "; Trusted reverse-proxy CIDRs for X-Forwarded-For (blank disables trust)\n");
+    // CIDR ranges configure proxy trust; they contain no credential or secret.
+    // The complete config, including actual TURN/MQTT credentials, is staged
+    // and published with mode 0600 before any of these values are written.
+    fprintf(file, "trusted_proxy_cidrs = %s\n", config->trusted_proxy_cidrs); // codeql[cpp/cleartext-storage-file] - non-secret CIDR list in private configuration
     fprintf(file, "demo_mode = %s  ; Demo mode: allows unauthenticated viewer access\n", config->demo_mode ? "true" : "false");
     fprintf(file, "force_mfa_on_login = %s  ; Require TOTP code with password at login (prevents password-only brute force)\n", config->force_mfa_on_login ? "true" : "false");
     fprintf(file, "login_rate_limit_enabled = %s  ; Enable login rate limiting\n", config->login_rate_limit_enabled ? "true" : "false");
@@ -2025,24 +3056,16 @@ int save_config(const config_t *config, const char *path) {
     fprintf(file, "webrtc_listen_port = %d\n", config->go2rtc_webrtc_listen_port);
     fprintf(file, "stun_enabled = %s\n", config->go2rtc_stun_enabled ? "true" : "false");
     fprintf(file, "stun_server = %s\n", config->go2rtc_stun_server);
-    if (config->go2rtc_external_ip[0] != '\0') {
-        fprintf(file, "external_ip = %s\n", config->go2rtc_external_ip);
-    }
-    if (config->go2rtc_ice_servers[0] != '\0') {
-        fprintf(file, "ice_servers = %s\n", config->go2rtc_ice_servers);
-    }
+    fprintf(file, "external_ip = %s\n", config->go2rtc_external_ip);
+    fprintf(file, "ice_servers = %s\n", config->go2rtc_ice_servers);
     fprintf(file, "webrtc_connection_timeout_ms = %d\n", config->webrtc_connection_timeout_ms);
     fprintf(file, "webrtc_ice_recovery_timeout_ms = %d\n", config->webrtc_ice_recovery_timeout_ms);
     fprintf(file, "force_native_hls = %s\n", config->go2rtc_force_native_hls ? "true" : "false");
     fprintf(file, "proxy_max_inflight = %d\n", config->go2rtc_proxy_max_inflight);
     // TURN server settings
     fprintf(file, "turn_enabled = %s\n", config->turn_enabled ? "true" : "false");
-    if (config->turn_server_url[0] != '\0') {
-        fprintf(file, "turn_server_url = %s\n", config->turn_server_url);
-    }
-    if (config->turn_username[0] != '\0') {
-        fprintf(file, "turn_username = %s\n", config->turn_username);
-    }
+    fprintf(file, "turn_server_url = %s\n", config->turn_server_url);
+    fprintf(file, "turn_username = %s\n", config->turn_username);
     if (config->turn_password[0] != '\0') {
         fprintf(file, "turn_password = %s\n", config->turn_password); // codeql[cpp/cleartext-storage-file] - user-configured credential stored in 0600 config file
     }
@@ -2081,20 +3104,49 @@ int save_config(const config_t *config, const char *path) {
     // Do NOT write [stream.X] sections here.
     
     int write_failed = ferror(file);
-    if (replacement_name[0] && (fflush(file) != 0 || fsync(fileno(file)) != 0)) write_failed = 1;
+    if (fflush(file) != 0 || fsync(fileno(file)) != 0) write_failed = 1;
+    /* Keep a stable handle to the private staging file for the in-place
+     * fallback, but close the stream before publishing so close errors count. */
+    int staged_fd = -1;
+    if (!write_failed) {
+        staged_fd = fcntl(fileno(file), F_DUPFD_CLOEXEC, 0);
+        if (staged_fd < 0) write_failed = 1;
+    }
     if (fclose(file) != 0) write_failed = 1;
-    if (!write_failed && replacement_name[0]) {
-        /* Do not replace a symlink, hardlink, or changed target introduced
-         * while the replacement was being written. */
-        struct stat current;
-        if (fstatat(dir_fd, validated_filename, &current, AT_SYMLINK_NOFOLLOW) != 0 ||
-            !S_ISREG(current.st_mode) || current.st_nlink != 1 ||
-            current.st_dev != config_stat.st_dev || current.st_ino != config_stat.st_ino ||
-            renameat(dir_fd, replacement_name, dir_fd, validated_filename) != 0) {
+    if (!write_failed) {
+        if (pthread_mutex_lock(&config_in_place_mutex) != 0) {
             write_failed = 1;
+        } else {
+            /* Do not replace a symlink, hardlink, or changed target introduced
+             * while the replacement was being written. */
+            struct stat current;
+            int stat_result = fstatat(dir_fd, validated_filename, &current, AT_SYMLINK_NOFOLLOW);
+            bool unchanged = target_exists
+                ? stat_result == 0 && S_ISREG(current.st_mode) && current.st_nlink == 1 &&
+                  current.st_dev == config_stat.st_dev && current.st_ino == config_stat.st_ino
+                : stat_result != 0 && errno == ENOENT;
+            if (!unchanged) {
+                write_failed = 1;
+            } else if (external_staging) {
+                if (publish_config_in_place_locked(dir_fd, validated_filename,
+                        &config_stat, original_fd, staged_fd) != 0) write_failed = 1;
+            } else if (renameat(dir_fd, replacement_name, dir_fd, validated_filename) != 0) {
+                if (errno == EBUSY && original_fd >= 0) {
+                    if (publish_config_in_place_locked(dir_fd, validated_filename,
+                            &config_stat, original_fd, staged_fd) != 0) write_failed = 1;
+                } else {
+                    write_failed = 1;
+                }
+            } else if (fsync(dir_fd) != 0) {
+                log_warn("Could not sync config directory after replacement: %s", strerror(errno));
+            }
+            pthread_mutex_unlock(&config_in_place_mutex);
         }
     }
-    if (replacement_name[0]) unlinkat(dir_fd, replacement_name, 0);
+    if (staged_fd >= 0) close(staged_fd);
+    if (external_staging) unlink(external_staging_path);
+    else unlinkat(dir_fd, replacement_name, 0);
+    close_original_config_fd(original_fd);
     close(dir_fd);
     if (write_failed) {
         log_error("Failed to write config file: %s", canonical_save_path);
@@ -2108,118 +3160,152 @@ int save_config(const config_t *config, const char *path) {
     return 0;
 }
 
+static bool config_copy_settings_only(config_t *dst, const config_t *src) {
+    if (!dst || !src) {
+        return false;
+    }
+
+    pthread_mutex_lock(&mp4_faststart_mutex);
+    *dst = *src;
+    pthread_mutex_unlock(&mp4_faststart_mutex);
+
+    // Saving settings does not serialize stream rows; avoid deep-copying them.
+    dst->streams = NULL;
+    return true;
+}
+
+int save_config(const config_t *config, const char *path) {
+    if (!config) return -1;
+    config_t snapshot = {0};
+    if (!config_copy_settings_only(&snapshot, config)) {
+        log_error("Could not create config snapshot for saving");
+        return -1;
+    }
+    int result = save_config_snapshot(&snapshot, path);
+    return result;
+}
+
 // Print configuration to stdout (for debugging)
 void print_config(const config_t *config) {
     if (!config) return;
-    
+
+    config_t snapshot = {0};
+    if (!config_copy(&snapshot, config)) {
+        log_error("Could not create config snapshot for printing");
+        return;
+    }
+
     printf("LightNVR Configuration:\n");
     printf("  General Settings:\n");
-    printf("    PID File: %s\n", config->pid_file);
-    printf("    Log File: %s\n", config->log_file);
-    printf("    Log Level: %d\n", config->log_level);
+    printf("    PID File: %s\n", snapshot.pid_file);
+    printf("    Log File: %s\n", snapshot.log_file);
+    printf("    Log Level: %d\n", snapshot.log_level);
     
     printf("  Storage Settings:\n");
-    printf("    Storage Path: %s\n", config->storage_path);
-    if (config->storage_path_hls[0] != '\0') {
-        printf("    HLS Storage Path: %s\n", config->storage_path_hls);
+    printf("    Storage Path: %s\n", snapshot.storage_path);
+    if (snapshot.storage_path_hls[0] != '\0') {
+        printf("    HLS Storage Path: %s\n", snapshot.storage_path_hls);
     }
-    printf("    Max Storage Size: %llu bytes\n", (unsigned long long)config->max_storage_size);
-    printf("    Retention Days: %d\n", config->retention_days);
-    printf("    Auto Delete Oldest: %s\n", config->auto_delete_oldest ? "true" : "false");
-    printf("    MP4 Faststart: %s\n", config_get_mp4_faststart(config) ? "true" : "false");
+    printf("    Max Storage Size: %llu bytes\n", (unsigned long long)snapshot.max_storage_size);
+    printf("    Retention Days: %d\n", snapshot.retention_days);
+    printf("    Auto Delete Oldest: %s\n", snapshot.auto_delete_oldest ? "true" : "false");
+    printf("    MP4 Faststart: %s\n", config_get_mp4_faststart(&snapshot) ? "true" : "false");
 
     printf("  Health Settings:\n");
-    printf("    Enabled: %s\n", config->health.enabled ? "true" : "false");
-    printf("    Profile: %s\n", config->health.profile);
+    printf("    Enabled: %s\n", snapshot.health.enabled ? "true" : "false");
+    printf("    Profile: %s\n", snapshot.health.profile);
     printf("    Sampling intervals: %u/%u/%u/%u seconds\n",
-           config->health.fast_interval_seconds,
-           config->health.normal_interval_seconds,
-           config->health.slow_interval_seconds,
-           config->health.device_interval_seconds);
+           snapshot.health.fast_interval_seconds,
+           snapshot.health.normal_interval_seconds,
+           snapshot.health.slow_interval_seconds,
+           snapshot.health.device_interval_seconds);
     
     printf("  Models Settings:\n");
-    printf("    Models Path: %s\n", config->models_path);
+    printf("    Models Path: %s\n", snapshot.models_path);
     
     printf("  API Detection Settings:\n");
-    printf("    API URL: %s\n", config->api_detection_url);
+    printf("    API URL: %s\n",
+           snapshot.api_detection_url[0] ? "(configured)" : "(not configured)");
     
     printf("  Database Settings:\n");
-    printf("    Database Path: %s\n", config->db_path);
-    printf("    Backup Interval: %d minutes\n", config->db_backup_interval_minutes);
-    printf("    Backup Retention Count: %d\n", config->db_backup_retention_count);
+    printf("    Database Path: %s\n", snapshot.db_path);
+    printf("    Backup Interval: %d minutes\n", snapshot.db_backup_interval_minutes);
+    printf("    Backup Retention Count: %d\n", snapshot.db_backup_retention_count);
     printf("    Startup Check: %s\n",
-           config->db_startup_check == DB_STARTUP_CHECK_OFF ? "off" :
-           config->db_startup_check == DB_STARTUP_CHECK_FULL ? "full" : "quick");
+           snapshot.db_startup_check == DB_STARTUP_CHECK_OFF ? "off" :
+           snapshot.db_startup_check == DB_STARTUP_CHECK_FULL ? "full" : "quick");
     printf("    Backup Verification: %s\n",
-           config->db_backup_verify == DB_BACKUP_VERIFY_OFF ? "off" :
-           config->db_backup_verify == DB_BACKUP_VERIFY_QUICK ? "quick" : "full");
+           snapshot.db_backup_verify == DB_BACKUP_VERIFY_OFF ? "off" :
+           snapshot.db_backup_verify == DB_BACKUP_VERIFY_QUICK ? "quick" : "full");
     printf("    Post-backup Script: %s\n",
-           config->db_post_backup_script[0] ? config->db_post_backup_script : "(disabled)");
+           snapshot.db_post_backup_script[0] ? snapshot.db_post_backup_script : "(disabled)");
     
     printf("  Web Server Settings:\n");
-    printf("    Web Port: %d\n", config->web_port);
-    printf("    Web Bind Address: %s\n", config->web_bind_ip);
-    printf("    Web Root: %s\n", config->web_root);
-    printf("    Web Auth Enabled: %s\n", config->web_auth_enabled ? "true" : "false");
-    printf("    Web Username: %s\n", config->web_username);
+    printf("    Web Port: %d\n", snapshot.web_port);
+    printf("    Web Bind Address: %s\n", snapshot.web_bind_ip);
+    printf("    Web Root: %s\n", snapshot.web_root);
+    printf("    Web Auth Enabled: %s\n", snapshot.web_auth_enabled ? "true" : "false");
+    printf("    Web Username: %s\n", snapshot.web_username);
     printf("    Web Password: %s\n", "********");
-    printf("    Audio Disabled: %s\n",  config->audio_disabled ? "true" : "false");
-    printf("    Auto Disabled: %s\n",   config->auto_disabled ? "true" : "false");
-    printf("    WebRTC Disabled: %s\n", config->webrtc_disabled ? "true" : "false");
-    printf("    HLS Disabled: %s\n",    config->hls_disabled ? "true" : "false");
-    printf("    MSE Disabled: %s\n",    config->mse_disabled ? "true" : "false");
-    printf("    Auth Idle Timeout: %d hours\n", config->auth_timeout_hours);
-    printf("    Auth Absolute Timeout: %d hours\n", config->auth_absolute_timeout_hours);
-    printf("    Trusted Device Lifetime: %d days\n", config->trusted_device_days);
-    printf("    Demo Mode: %s\n", config->demo_mode ? "true" : "false");
-    printf("    Force MFA on Login: %s\n", config->force_mfa_on_login ? "true" : "false");
-    printf("    Login Rate Limit: %s\n", config->login_rate_limit_enabled ? "true" : "false");
-    printf("    Login Rate Limit Max Attempts: %d\n", config->login_rate_limit_max_attempts);
-    printf("    Login Rate Limit Window: %d seconds\n", config->login_rate_limit_window_seconds);
+    printf("    Audio Disabled: %s\n",  snapshot.audio_disabled ? "true" : "false");
+    printf("    Auto Disabled: %s\n",   snapshot.auto_disabled ? "true" : "false");
+    printf("    WebRTC Disabled: %s\n", snapshot.webrtc_disabled ? "true" : "false");
+    printf("    HLS Disabled: %s\n",    snapshot.hls_disabled ? "true" : "false");
+    printf("    MSE Disabled: %s\n",    snapshot.mse_disabled ? "true" : "false");
+    printf("    Auth Idle Timeout: %d hours\n", snapshot.auth_timeout_hours);
+    printf("    Auth Absolute Timeout: %d hours\n", snapshot.auth_absolute_timeout_hours);
+    printf("    Trusted Device Lifetime: %d days\n", snapshot.trusted_device_days);
+    printf("    Demo Mode: %s\n", snapshot.demo_mode ? "true" : "false");
+    printf("    Force MFA on Login: %s\n", snapshot.force_mfa_on_login ? "true" : "false");
+    printf("    Login Rate Limit: %s\n", snapshot.login_rate_limit_enabled ? "true" : "false");
+    printf("    Login Rate Limit Max Attempts: %d\n", snapshot.login_rate_limit_max_attempts);
+    printf("    Login Rate Limit Window: %d seconds\n", snapshot.login_rate_limit_window_seconds);
 
     printf("  Stream Settings:\n");
     printf("    Max Streams: %d (runtime) / %d (compile-time ceiling)\n",
-           config->max_streams, MAX_STREAMS);
-    printf("  Web Thread Pool Size: %d\n", config->web_thread_pool_size);
+           snapshot.max_streams, MAX_STREAMS);
+    printf("  Web Thread Pool Size: %d\n", snapshot.web_thread_pool_size);
     
     printf("  Memory Optimization:\n");
-    printf("    Buffer Size: %d KB\n", config->buffer_size);
-    printf("    Use Swap: %s\n", config->use_swap ? "true" : "false");
-    printf("    Swap File: %s\n", config->swap_file);
-    printf("    Swap Size: %llu bytes\n", (unsigned long long)config->swap_size);
+    printf("    Buffer Size: %d KB\n", snapshot.buffer_size);
+    printf("    Use Swap: %s\n", snapshot.use_swap ? "true" : "false");
+    printf("    Swap File: %s\n", snapshot.swap_file);
+    printf("    Swap Size: %llu bytes\n", (unsigned long long)snapshot.swap_size);
     
     printf("  Hardware Acceleration:\n");
-    printf("    HW Accel Enabled: %s\n", config->hw_accel_enabled ? "true" : "false");
-    printf("    HW Accel Device: %s\n", config->hw_accel_device);
+    printf("    HW Accel Enabled: %s\n", snapshot.hw_accel_enabled ? "true" : "false");
+    printf("    HW Accel Device: %s\n", snapshot.hw_accel_device);
     
     printf("  Stream Configurations:\n");
-    for (int i = 0; i < config->max_streams; i++) {
-        if (strlen(config->streams[i].name) > 0) {
+    for (int i = 0; snapshot.streams && i < snapshot.max_streams; i++) {
+        if (strlen(snapshot.streams[i].name) > 0) {
             printf("    Stream %d:\n", i);
-            printf("      Name: %s\n", config->streams[i].name);
-            printf("      URL: %s\n", config->streams[i].url);
-            printf("      Enabled: %s\n", config->streams[i].enabled ? "true" : "false");
-            printf("      Resolution: %dx%d\n", config->streams[i].width, config->streams[i].height);
-            printf("      FPS: %d\n", config->streams[i].fps);
-            printf("      Codec: %s\n", config->streams[i].codec);
-            printf("      Priority: %d\n", config->streams[i].priority);
-            printf("      Record: %s\n", config->streams[i].record ? "true" : "false");
-            printf("      Segment Duration: %d seconds\n", config->streams[i].segment_duration);
+            printf("      Name: %s\n", snapshot.streams[i].name);
+            printf("      URL: %s\n", snapshot.streams[i].url[0] ? "[redacted]" : "(empty)");
+            printf("      Enabled: %s\n", snapshot.streams[i].enabled ? "true" : "false");
+            printf("      Resolution: %dx%d\n", snapshot.streams[i].width, snapshot.streams[i].height);
+            printf("      FPS: %d\n", snapshot.streams[i].fps);
+            printf("      Codec: %s\n", snapshot.streams[i].codec);
+            printf("      Priority: %d\n", snapshot.streams[i].priority);
+            printf("      Record: %s\n", snapshot.streams[i].record ? "true" : "false");
+            printf("      Segment Duration: %d seconds\n", snapshot.streams[i].segment_duration);
             printf("      Detection-based Recording: %s\n", 
-                   config->streams[i].detection_based_recording ? "true" : "false");
+                   snapshot.streams[i].detection_based_recording ? "true" : "false");
             printf("      Record Audio: %s\n",
-                   config->streams[i].record_audio ? "true" : "false");
+                   snapshot.streams[i].record_audio ? "true" : "false");
             
-            if (config->streams[i].detection_based_recording) {
+            if (snapshot.streams[i].detection_based_recording) {
                 printf("      Detection Model: %s\n", 
-                       config->streams[i].detection_model[0] ? config->streams[i].detection_model : "None");
-                printf("      Detection Interval: %d seconds\n", config->streams[i].detection_interval);
-                printf("      Detection Threshold: %.2f\n", config->streams[i].detection_threshold);
-                printf("      Pre-detection Buffer: %d seconds\n", config->streams[i].pre_detection_buffer);
-                printf("      Post-detection Buffer: %d seconds\n", config->streams[i].post_detection_buffer);
+                       snapshot.streams[i].detection_model[0] ? snapshot.streams[i].detection_model : "None");
+                printf("      Detection Interval: %d seconds\n", snapshot.streams[i].detection_interval);
+                printf("      Detection Threshold: %.2f\n", snapshot.streams[i].detection_threshold);
+                printf("      Pre-detection Buffer: %d seconds\n", snapshot.streams[i].pre_detection_buffer);
+                printf("      Post-detection Buffer: %d seconds\n", snapshot.streams[i].post_detection_buffer);
             }
         }
     }
+
+    free(snapshot.streams);
 }
 
 /* ------------------------------------------------------------------------- */
@@ -2276,7 +3362,9 @@ bool config_set_api_detection_format(config_t *config, const char *name) {
     if (!config || !api_detection_format_parse(name, &format)) {
         return false;
     }
+    pthread_mutex_lock(&mp4_faststart_mutex);
     safe_strcpy(config->api_detection_format, api_detection_format_name(format),
                 sizeof(config->api_detection_format), 0);
+    pthread_mutex_unlock(&mp4_faststart_mutex);
     return true;
 }

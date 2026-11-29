@@ -144,8 +144,9 @@ target_sources(test_stream_frame_rate PRIVATE
 # Layer 2: lightnvr_lib tests — compiled functions + optional SQLite
 # ====================================================================
 add_layer2_test(test_config CI_UNIT CI_SANITIZER)
-target_link_options(test_config PRIVATE -Wl,--wrap=fchmod -Wl,--wrap=renameat)
+target_link_options(test_config PRIVATE -Wl,--wrap=fchmod -Wl,--wrap=renameat -Wl,--wrap=fdopen -Wl,--wrap=pwrite)
 add_layer2_test(test_db_core_initialization CI_UNIT CI_SANITIZER)
+target_link_options(test_db_core_initialization PRIVATE -Wl,--wrap=sqlite3_open_v2)
 add_layer2_test(test_db_backup_publication CI_UNIT CI_SANITIZER)
 target_link_options(test_db_backup_publication PRIVATE -Wl,--wrap=rename -Wl,--wrap=fsync -Wl,--wrap=write)
 set_tests_properties(test_db_backup_publication PROPERTIES TIMEOUT 30)
@@ -367,6 +368,11 @@ target_link_options(test_api_handlers_openapi PRIVATE
     "-Wl,--wrap=cJSON_PrintUnformatted")
 set_tests_properties(test_api_handlers_openapi PROPERTIES TIMEOUT 30)
 add_layer3_test(test_libuv_handler_lifecycle CI_UNIT CI_SANITIZER)
+add_layer3_test(test_libuv_shared_loop CI_UNIT CI_SANITIZER)
+add_layer3_test(test_libuv_range_header CI_UNIT CI_SANITIZER)
+add_layer3_test(test_libuv_thread_start_failure CI_UNIT CI_SANITIZER)
+target_link_options(test_libuv_thread_start_failure PRIVATE "-Wl,--wrap=uv_thread_create")
+set_tests_properties(test_libuv_shared_loop PROPERTIES TIMEOUT 15)
 set_tests_properties(test_libuv_handler_lifecycle PROPERTIES TIMEOUT 25)
 add_layer2_test(test_authorization_snapshot CI_UNIT CI_SANITIZER)
 target_link_options(test_authorization_snapshot PRIVATE
@@ -556,7 +562,7 @@ set_tests_properties(test_hls_cleanup PROPERTIES TIMEOUT 30)
 add_layer3_test(test_hls_reconnect_backoff)
 target_link_options(test_hls_reconnect_backoff PRIVATE "-Wl,--wrap=av_usleep")
 set_tests_properties(test_hls_reconnect_backoff PROPERTIES TIMEOUT 10)
-add_layer3_test(test_mp4_writer_watchdog)
+add_layer3_test(test_mp4_writer_watchdog CI_UNIT CI_SANITIZER)
 add_layer3_test(test_mp4_segment_timestamps)
 add_layer3_test(test_mp4_segment_boundaries CI_UNIT CI_SANITIZER)
 target_link_options(test_mp4_segment_boundaries PRIVATE

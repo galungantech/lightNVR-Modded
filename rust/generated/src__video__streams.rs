@@ -7,8 +7,21 @@ unsafe extern "C" {
     pub type AVIAMFMixPresentation;
     pub type AVIAMFAudioElement;
     pub type AVCodecTag;
+    unsafe fn pthread_once(
+        __once_control: *mut pthread_once_t,
+        __init_routine: Option<unsafe extern "C" fn() -> ()>,
+    ) -> ::core::ffi::c_int;
     unsafe fn pthread_mutex_lock(__mutex: *mut pthread_mutex_t) -> ::core::ffi::c_int;
     unsafe fn pthread_mutex_unlock(__mutex: *mut pthread_mutex_t) -> ::core::ffi::c_int;
+    unsafe fn pthread_key_create(
+        __key: *mut pthread_key_t,
+        __destr_function: Option<unsafe extern "C" fn(*mut ::core::ffi::c_void) -> ()>,
+    ) -> ::core::ffi::c_int;
+    unsafe fn pthread_getspecific(__key: pthread_key_t) -> *mut ::core::ffi::c_void;
+    unsafe fn pthread_setspecific(
+        __key: pthread_key_t,
+        __pointer: *const ::core::ffi::c_void,
+    ) -> ::core::ffi::c_int;
     unsafe fn _log_message_ctx(
         level: log_level_t,
         component: *const ::core::ffi::c_char,
@@ -16,7 +29,8 @@ unsafe extern "C" {
         format: *const ::core::ffi::c_char,
         ...
     );
-    unsafe fn config_copy(destination: *mut config_t, source: *const config_t);
+    unsafe fn config_copy(destination: *mut config_t, source: *const config_t) -> bool;
+    unsafe fn config_reset_stream_slots(config: *mut config_t) -> ::core::ffi::c_int;
     static mut g_config: config_t;
     unsafe fn get_stream_config(
         handle: stream_handle_t,
@@ -73,6 +87,8 @@ pub struct __pthread_mutex_s {
     pub __glibc_reserved: ::core::ffi::c_short,
     pub __list: __pthread_list_t,
 }
+pub type pthread_key_t = ::core::ffi::c_uint;
+pub type pthread_once_t = ::core::ffi::c_int;
 #[derive(Copy, Clone)]
 #[repr(C)]
 pub union pthread_mutex_t {
@@ -1754,17 +1770,10 @@ impl stream_state_t {
     pub const STREAM_STATE_ERROR: Self = Self(4);
     pub const STREAM_STATE_RECONNECTING: Self = Self(5);
 }
+pub const PTHREAD_ONCE_INIT: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
 pub const LOG_COMPONENT: *const ::core::ffi::c_char = NULL as *const ::core::ffi::c_char;
 pub const _log_stream_name: *const ::core::ffi::c_char = NULL as *const ::core::ffi::c_char;
 pub const MAX_STREAMS: ::core::ffi::c_int = LIGHTNVR_MAX_STREAMS;
-#[inline]
-unsafe extern "C" fn configured_stream_slots() -> ::core::ffi::c_int {
-    let mut slots: ::core::ffi::c_int = g_config.max_streams;
-    if slots <= 0 as ::core::ffi::c_int || slots > MAX_STREAMS {
-        return MAX_STREAMS;
-    }
-    return slots;
-}
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn get_stream_hls_writer(mut stream: stream_handle_t) -> *mut hls_writer_t {
     if stream.is_null() {
@@ -1843,6 +1852,32 @@ pub unsafe extern "C" fn get_stream_hls_writer(mut stream: stream_handle_t) -> *
         return ::core::ptr::null_mut::<hls_writer_t>();
     }
     return (*state).hls_ctx as *mut hls_writer_t;
+}
+static mut streaming_snapshot_key: pthread_key_t = 0;
+static mut streaming_snapshot_once: pthread_once_t = PTHREAD_ONCE_INIT;
+static mut streaming_snapshot_key_result: ::core::ffi::c_int = -1 as ::core::ffi::c_int;
+unsafe extern "C" fn destroy_streaming_snapshot(mut value: *mut ::core::ffi::c_void) {
+    let mut snapshot: *mut config_t = value as *mut config_t;
+    if !snapshot.is_null() {
+        free((*snapshot).streams as *mut ::core::ffi::c_void);
+        free(snapshot as *mut ::core::ffi::c_void);
+    }
+}
+unsafe extern "C" fn init_streaming_snapshot_key() {
+    streaming_snapshot_key_result = pthread_key_create(
+        &raw mut streaming_snapshot_key,
+        Some(destroy_streaming_snapshot as unsafe extern "C" fn(*mut ::core::ffi::c_void) -> ()),
+    );
+}
+unsafe extern "C" fn usable_streaming_snapshot(mut snapshot: *mut config_t) -> *mut config_t {
+    if snapshot.is_null()
+        || (*snapshot).streams.is_null()
+        || (*snapshot).max_streams <= 0 as ::core::ffi::c_int
+        || (*snapshot).max_streams > MAX_STREAMS
+    {
+        return ::core::ptr::null_mut::<config_t>();
+    }
+    return snapshot;
 }
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn get_streaming_config() -> *mut config_t {
@@ -1996,26 +2031,70 @@ pub unsafe extern "C" fn get_streaming_config() -> *mut config_t {
             },
         },
     };
+    let mut snapshot: *mut config_t = ::core::ptr::null_mut::<config_t>();
+    if pthread_once(
+        &raw mut streaming_snapshot_once,
+        Some(init_streaming_snapshot_key as unsafe extern "C" fn() -> ()),
+    ) != 0 as ::core::ffi::c_int
+        || streaming_snapshot_key_result != 0 as ::core::ffi::c_int
+    {
+        return ::core::ptr::null_mut::<config_t>();
+    }
+    snapshot = pthread_getspecific(streaming_snapshot_key) as *mut config_t;
+    if snapshot.is_null() {
+        snapshot = calloc(1 as size_t, ::core::mem::size_of::<config_t>()) as *mut config_t;
+        if snapshot.is_null() {
+            return ::core::ptr::null_mut::<config_t>();
+        }
+        if pthread_setspecific(
+            streaming_snapshot_key,
+            snapshot as *const ::core::ffi::c_void,
+        ) != 0 as ::core::ffi::c_int
+        {
+            free(snapshot as *mut ::core::ffi::c_void);
+            return ::core::ptr::null_mut::<config_t>();
+        }
+    }
     pthread_mutex_lock(&raw mut config_mutex);
-    config_copy(&raw mut db_config, &raw mut g_config);
-    let mut ms: ::core::ffi::c_int = configured_stream_slots();
+    if !config_copy(&raw mut db_config, &raw mut g_config) {
+        pthread_mutex_unlock(&raw mut config_mutex);
+        return usable_streaming_snapshot(snapshot);
+    }
+    if config_reset_stream_slots(&raw mut db_config) != 0 as ::core::ffi::c_int {
+        pthread_mutex_unlock(&raw mut config_mutex);
+        return usable_streaming_snapshot(snapshot);
+    }
+    let mut ms: ::core::ffi::c_int = db_config.max_streams;
     let mut db_streams: *mut stream_config_t =
         calloc(ms as size_t, ::core::mem::size_of::<stream_config_t>()) as *mut stream_config_t;
-    if !db_streams.is_null() {
-        let mut count: ::core::ffi::c_int = get_all_stream_configs(db_streams, ms);
-        if count > 0 as ::core::ffi::c_int {
-            let mut i: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
-            while i < count && i < ms {
-                memcpy(
-                    db_config.streams.offset(i as isize) as *mut ::core::ffi::c_void,
-                    db_streams.offset(i as isize) as *const ::core::ffi::c_void,
-                    ::core::mem::size_of::<stream_config_t>(),
-                );
-                i += 1;
-            }
+    if db_streams.is_null() {
+        if (*snapshot).streams.is_null() {
+            config_copy(snapshot, &raw mut g_config);
         }
-        free(db_streams as *mut ::core::ffi::c_void);
+        pthread_mutex_unlock(&raw mut config_mutex);
+        return usable_streaming_snapshot(snapshot);
     }
+    let mut count: ::core::ffi::c_int = get_all_stream_configs(db_streams, ms);
+    if count < 0 as ::core::ffi::c_int {
+        free(db_streams as *mut ::core::ffi::c_void);
+        if (*snapshot).streams.is_null() {
+            config_copy(snapshot, &raw mut g_config);
+        }
+        pthread_mutex_unlock(&raw mut config_mutex);
+        return usable_streaming_snapshot(snapshot);
+    }
+    if count > 0 as ::core::ffi::c_int {
+        let mut i: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
+        while i < count && i < ms {
+            memcpy(
+                db_config.streams.offset(i as isize) as *mut ::core::ffi::c_void,
+                db_streams.offset(i as isize) as *const ::core::ffi::c_void,
+                ::core::mem::size_of::<stream_config_t>(),
+            );
+            i += 1;
+        }
+    }
+    free(db_streams as *mut ::core::ffi::c_void);
     _log_message_ctx(
         log_level_t::LOG_LEVEL_DEBUG,
         LOG_COMPONENT,
@@ -2030,8 +2109,12 @@ pub unsafe extern "C" fn get_streaming_config() -> *mut config_t {
         b"get_streaming_config: Using database path: %s\0".as_ptr() as *const ::core::ffi::c_char,
         &raw mut db_config.db_path as *mut ::core::ffi::c_char,
     );
+    if !config_copy(snapshot, &raw mut db_config) {
+        pthread_mutex_unlock(&raw mut config_mutex);
+        return usable_streaming_snapshot(snapshot);
+    }
     pthread_mutex_unlock(&raw mut config_mutex);
-    return &raw mut db_config;
+    return snapshot;
 }
 unsafe extern "C" fn should_use_go2rtc() -> bool {
     return g_config.go2rtc_enabled;
@@ -2059,7 +2142,10 @@ pub unsafe extern "C" fn stream_restart_hls(
     mut stream_name: *const ::core::ffi::c_char,
 ) -> ::core::ffi::c_int {
     if should_use_go2rtc() {
-        go2rtc_integration_stop_hls(stream_name);
+        let mut stop_result: ::core::ffi::c_int = go2rtc_integration_stop_hls(stream_name);
+        if stop_result != 0 as ::core::ffi::c_int {
+            return stop_result;
+        }
         return go2rtc_integration_start_hls(stream_name);
     }
     return restart_hls_stream(stream_name);
@@ -2083,7 +2169,9 @@ pub unsafe extern "C" fn stop_transcode_stream(
         );
     }
     if should_use_go2rtc() {
-        if go2rtc_integration_stop_recording(stream_name) != 0 as ::core::ffi::c_int {
+        let mut recording_stop_result: ::core::ffi::c_int =
+            go2rtc_integration_stop_recording(stream_name);
+        if recording_stop_result != 0 as ::core::ffi::c_int {
             _log_message_ctx(
                 log_level_t::LOG_LEVEL_WARN,
                 LOG_COMPONENT,
@@ -2092,6 +2180,9 @@ pub unsafe extern "C" fn stop_transcode_stream(
                     as *const ::core::ffi::c_char,
                 stream_name,
             );
+            if result == 0 as ::core::ffi::c_int {
+                result = recording_stop_result;
+            }
         }
     } else {
         unregister_mp4_writer_for_stream(stream_name);

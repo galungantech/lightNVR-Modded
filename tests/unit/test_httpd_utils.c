@@ -1,6 +1,6 @@
 /**
  * @file test_httpd_utils.c
- * @brief Layer 2 Unity tests for web/httpd_utils.c
+ * @brief Layer 2 Unity tests for web/httpd_utils.c and related auth/proxy helpers
  *
  * Tests:
  *   httpd_parse_json_body()             - JSON body parsing
@@ -8,10 +8,13 @@
  *   httpd_get_session_token()           - Cookie session= extraction
  *   httpd_get_cookie_value()            - Generic cookie extraction
  *   httpd_is_demo_mode()               - g_config.demo_mode wrapper
- *   httpd_get_authenticated_user()     - auth-disabled path (no DB needed)
- *   httpd_check_admin_privileges()     - auth-disabled path (no DB needed)
+ *   httpd_get_authenticated_user()     - auth-disabled and DB-backed Basic/session/API-key authentication paths
+ *   httpd_check_admin_privileges()     - admin checks across enabled/disabled auth configurations
+ *   auth/session flows                 - password-change and MFA-related behavior
+ *   go2rtc proxy handlers              - request/authorization behavior covered by unit tests in this file
  *
  * All tests use synthetic http_request_t structs; no network or browser needed.
+ * Database access is required for this suite (setUp() performs auth-table cleanup before each test).
  * "admin:password" in Base64 is "YWRtaW46cGFzc3dvcmQ=".
  */
 
@@ -21,9 +24,12 @@
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include <stdint.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <sqlite3.h>
+#include <mbedtls/md.h>
 
 #include <cjson/cJSON.h>
 
@@ -45,8 +51,6 @@
 /* ---- external globals from lightnvr_lib ---- */
 extern config_t g_config;
 
-#define TEST_DB_PATH "/tmp/lightnvr_test_httpd_utils.db"
-
 /* ---- header helper ---- */
 static void add_header(http_request_t *req, const char *name, const char *value) {
     if (req->num_headers >= MAX_HEADERS) return;
@@ -65,6 +69,27 @@ static const char *find_response_header(const http_response_t *res, const char *
         }
     }
     return NULL;
+}
+
+static void extract_session_token_from_response(const http_response_t *res, char *token_out, size_t token_out_size) {
+    TEST_ASSERT_NOT_NULL(token_out);
+    TEST_ASSERT_TRUE(token_out_size > 0);
+
+    const char *set_cookie = find_response_header(res, "Set-Cookie");
+    TEST_ASSERT_NOT_NULL(set_cookie);
+
+    const char *token_start = strstr(set_cookie, "session=");
+    TEST_ASSERT_NOT_NULL(token_start);
+    token_start += strlen("session=");
+
+    const char *token_end = strchr(token_start, ';');
+    TEST_ASSERT_NOT_NULL(token_end);
+
+    size_t token_len = (size_t)(token_end - token_start);
+    TEST_ASSERT_TRUE(token_len < token_out_size);
+
+    memcpy(token_out, token_start, token_len);
+    token_out[token_len] = '\0';
 }
 
 static void clear_auth_data(void) {
@@ -93,11 +118,42 @@ void setUp(void) {
     g_config.web_auth_enabled = true;
     g_config.demo_mode = false;
     g_config.force_mfa_on_login = false;
+    g_config.auth_absolute_timeout_hours = 0;
+    g_config.trusted_device_days = 30;
     g_config.web_password[0] = '\0';
     g_config.trusted_proxy_cidrs[0] = '\0';
+    httpd_set_secure_cookies(false);
     clear_auth_data();
 }
-void tearDown(void) {}
+void tearDown(void) {
+    httpd_set_secure_cookies(false);
+}
+
+static void current_test_totp_code_at(time_t now, char code[7]) {
+    /* Raw bytes of the JBSWY3DPEHPK3PXP secret configured by the test. */
+    const unsigned char key[] = {'H', 'e', 'l', 'l', 'o', '!', 0xde, 0xad, 0xbe, 0xef};
+    TEST_ASSERT_TRUE(now >= 0);
+    uint64_t step = (uint64_t)now / 30;
+    unsigned char counter[8], digest[20];
+    for (int i = 7; i >= 0; i--) {
+        counter[i] = (unsigned char)(step & 0xff);
+        step >>= 8;
+    }
+    const mbedtls_md_info_t *sha1 = mbedtls_md_info_from_type(MBEDTLS_MD_SHA1);
+    TEST_ASSERT_NOT_NULL(sha1);
+    TEST_ASSERT_EQUAL_INT(0, mbedtls_md_hmac(sha1, key, sizeof(key),
+                                            counter, sizeof(counter), digest));
+    int offset = digest[19] & 0x0f;
+    uint32_t value = ((uint32_t)(digest[offset] & 0x7f) << 24) |
+                     ((uint32_t)digest[offset + 1] << 16) |
+                     ((uint32_t)digest[offset + 2] << 8) |
+                     digest[offset + 3];
+    snprintf(code, 7, "%06u", value % 1000000);
+}
+
+static void current_test_totp_code(char code[7]) {
+    current_test_totp_code_at(time(NULL), code);
+}
 
 static void set_must_change_password(int64_t user_id, bool required) {
     sqlite3 *db = get_db_handle();
@@ -135,6 +191,46 @@ void test_parse_json_valid_body(void) {
     TEST_ASSERT_NOT_NULL(foo);
     TEST_ASSERT_EQUAL_INT(42, (int)cJSON_GetNumberValue(foo));
     cJSON_Delete(json);
+}
+
+void test_parse_json_valid_body_without_nul_terminator(void) {
+    const unsigned char js[] = { '{', '\"', 'f', 'o', 'o', '\"', ':', '4', '2', '}' };
+    http_request_t req;
+    http_request_init(&req);
+    req.body     = (void *)js;
+    req.body_len = sizeof(js);
+
+    cJSON *json = httpd_parse_json_body(&req);
+    TEST_ASSERT_NOT_NULL(json);
+
+    cJSON *foo = cJSON_GetObjectItem(json, "foo");
+    TEST_ASSERT_NOT_NULL(foo);
+    TEST_ASSERT_EQUAL_INT(42, (int)cJSON_GetNumberValue(foo));
+    cJSON_Delete(json);
+}
+
+void test_parse_json_ignores_bytes_beyond_body_len(void) {
+    const unsigned char js[] = { '4', '2', '7', '\0' };
+    http_request_t req;
+    http_request_init(&req);
+    req.body     = (void *)js;
+    req.body_len = 2; /* Parse only "42"; reading past body_len would produce 427 */
+
+    cJSON *json = httpd_parse_json_body(&req);
+    TEST_ASSERT_NOT_NULL(json);
+    TEST_ASSERT_TRUE(cJSON_IsNumber(json));
+    TEST_ASSERT_EQUAL_INT(42, (int)cJSON_GetNumberValue(json));
+    cJSON_Delete(json);
+}
+
+void test_parse_json_rejects_truncated_body(void) {
+    const char js[] = "{\"foo\":42}";
+    http_request_t req;
+    http_request_init(&req);
+    req.body = (void *)js;
+    req.body_len = strlen("{\"foo\":4");
+
+    TEST_ASSERT_NULL(httpd_parse_json_body(&req));
 }
 
 void test_parse_json_invalid_body_returns_null(void) {
@@ -285,6 +381,21 @@ void test_get_effective_client_ip_uses_forwarded_for_from_comma_separated_truste
     TEST_ASSERT_EQUAL_STRING("198.51.100.44", client_ip);
 }
 
+void test_get_effective_client_ip_stops_at_untrusted_intermediary(void) {
+    safe_strcpy(g_config.trusted_proxy_cidrs, "127.0.0.1/32",
+            sizeof(g_config.trusted_proxy_cidrs), 0);
+
+    http_request_t req;
+    http_request_init(&req);
+    safe_strcpy(req.client_ip, "127.0.0.1", sizeof(req.client_ip), 0);
+    add_header(&req, "X-Forwarded-For", "198.51.100.200, 203.0.113.10, 127.0.0.1");
+
+    char client_ip[64] = {0};
+    int rc = httpd_get_effective_client_ip(&req, client_ip, sizeof(client_ip));
+    TEST_ASSERT_EQUAL_INT(0, rc);
+    TEST_ASSERT_EQUAL_STRING("203.0.113.10", client_ip);
+}
+
 void test_get_effective_client_ip_ignores_forwarded_for_from_untrusted_proxy(void) {
     safe_strcpy(g_config.trusted_proxy_cidrs, "127.0.0.1/32", sizeof(g_config.trusted_proxy_cidrs), 0);
 
@@ -383,7 +494,9 @@ void test_auth_cookie_helpers_add_and_clear_expected_headers(void) {
 
 void test_auth_cookies_are_secure_only_while_https_is_on(void) {
     http_response_t res;
+    http_response_t res_disabled;
     http_response_init(&res);
+    http_response_init(&res_disabled);
     g_config.trusted_device_days = 7;
 
     httpd_set_secure_cookies(true);
@@ -391,7 +504,6 @@ void test_auth_cookies_are_secure_only_while_https_is_on(void) {
     httpd_clear_session_cookie(&res);
     httpd_add_trusted_device_cookie(&res, "trusted-token");
     httpd_clear_trusted_device_cookie(&res);
-    httpd_set_secure_cookies(false);
 
     TEST_ASSERT_EQUAL_INT(4, res.num_headers);
     for (int i = 0; i < res.num_headers; i++) {
@@ -401,7 +513,23 @@ void test_auth_cookies_are_secure_only_while_https_is_on(void) {
     }
     TEST_ASSERT_EQUAL_STRING("session=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax; Secure",
                              res.headers[1].value);
+
+    httpd_set_secure_cookies(false);
     TEST_ASSERT_FALSE(httpd_secure_cookies());
+
+    httpd_add_session_cookie(&res_disabled, "session-token");
+    httpd_clear_session_cookie(&res_disabled);
+    httpd_add_trusted_device_cookie(&res_disabled, "trusted-token");
+    httpd_clear_trusted_device_cookie(&res_disabled);
+
+    TEST_ASSERT_EQUAL_INT(4, res_disabled.num_headers);
+    for (int i = 0; i < res_disabled.num_headers; i++) {
+        TEST_ASSERT_NULL(strstr(res_disabled.headers[i].value, "Secure"));
+    }
+    TEST_ASSERT_EQUAL_STRING("session=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax",
+                             res_disabled.headers[1].value);
+
+    http_response_free(&res_disabled);
     http_response_free(&res);
 }
 
@@ -505,7 +633,6 @@ void test_get_authenticated_user_rejects_basic_auth_from_disallowed_ip(void) {
 void test_get_authenticated_user_rejects_session_from_disallowed_ip(void) {
     int64_t uid = 0;
     TEST_ASSERT_EQUAL_INT(0, db_auth_create_user("sessip", "password123", NULL, USER_ROLE_USER, true, &uid));
-    TEST_ASSERT_EQUAL_INT(0, db_auth_set_allowed_login_cidrs(uid, "192.0.2.0/24"));
 
     char token[128] = {0};
     TEST_ASSERT_EQUAL_INT(0, db_auth_create_session(uid, "192.0.2.10", "TestAgent", 3600, token, sizeof(token)));
@@ -515,12 +642,20 @@ void test_get_authenticated_user_rejects_session_from_disallowed_ip(void) {
     char cookie[160] = {0};
     snprintf(cookie, sizeof(cookie), "session=%s", token);
     add_header(&req, "Cookie", cookie);
-    safe_strcpy(req.client_ip, "198.51.100.10", sizeof(req.client_ip), 0);
     safe_strcpy(req.user_agent, "TestAgent", sizeof(req.user_agent), 0);
+    safe_strcpy(req.client_ip, "192.0.2.10", sizeof(req.client_ip), 0);
 
     user_t user;
     memset(&user, 0, sizeof(user));
+
+    /* Control: same session must authenticate from its recorded IP without CIDR restriction. */
     int rc = httpd_get_authenticated_user(&req, &user);
+    TEST_ASSERT_EQUAL_INT(1, rc);
+
+    /* Apply an excluding CIDR and verify rejection using the same session and same IP. */
+    TEST_ASSERT_EQUAL_INT(0, db_auth_set_allowed_login_cidrs(uid, "198.51.100.0/24"));
+    memset(&user, 0, sizeof(user));
+    rc = httpd_get_authenticated_user(&req, &user);
     TEST_ASSERT_EQUAL_INT(0, rc);
 }
 
@@ -602,6 +737,21 @@ void test_required_password_change_restricts_password_auth_but_not_api_keys_or_d
              (long long)uid);
     TEST_ASSERT_EQUAL_INT(1, httpd_get_authenticated_user(&req, &user));
 
+    req.method = HTTP_METHOD_GET;
+    TEST_ASSERT_EQUAL_INT(0, httpd_get_authenticated_user(&req, &user));
+    req.method = HTTP_METHOD_POST;
+    TEST_ASSERT_EQUAL_INT(0, httpd_get_authenticated_user(&req, &user));
+    req.method = HTTP_METHOD_DELETE;
+    TEST_ASSERT_EQUAL_INT(0, httpd_get_authenticated_user(&req, &user));
+
+    req.method = HTTP_METHOD_PUT;
+    snprintf(req.path, sizeof(req.path), "/api/auth/users/%lld/password/reset",
+             (long long)uid);
+    TEST_ASSERT_EQUAL_INT(0, httpd_get_authenticated_user(&req, &user));
+    snprintf(req.path, sizeof(req.path), "/api/auth/users/%lld/password/extra",
+             (long long)uid);
+    TEST_ASSERT_EQUAL_INT(0, httpd_get_authenticated_user(&req, &user));
+
     safe_strcpy(req.path, "/api/auth/users/999/password", sizeof(req.path), 0);
     TEST_ASSERT_EQUAL_INT(0, httpd_get_authenticated_user(&req, &user));
 
@@ -658,6 +808,16 @@ void test_forced_password_handler_verifies_current_password_clears_flag_and_sess
     http_response_init(&res);
     handle_users_change_password(&req, &res);
     TEST_ASSERT_EQUAL_INT(401, res.status_code);
+
+    user_t user_after_wrong_password;
+    TEST_ASSERT_EQUAL_INT(0, db_auth_get_user_by_id(uid, &user_after_wrong_password));
+    TEST_ASSERT_TRUE(user_after_wrong_password.must_change_password);
+    TEST_ASSERT_EQUAL_INT(0, db_auth_authenticate(
+        "changeadmin", "password123", NULL));
+    TEST_ASSERT_NOT_EQUAL(0, db_auth_authenticate(
+        "changeadmin", "replacement1", NULL));
+    TEST_ASSERT_EQUAL_INT(0, db_auth_validate_session(token, NULL));
+
     http_response_free(&res);
 
     const char *body =
@@ -677,6 +837,8 @@ void test_forced_password_handler_verifies_current_password_clears_flag_and_sess
     TEST_ASSERT_FALSE(user.must_change_password);
     TEST_ASSERT_EQUAL_INT(0, db_auth_authenticate(
         "changeadmin", "replacement1", NULL));
+    TEST_ASSERT_NOT_EQUAL(0, db_auth_authenticate(
+        "changeadmin", "password123", NULL));
     TEST_ASSERT_NOT_EQUAL(0, db_auth_validate_session(token, NULL));
 }
 
@@ -711,6 +873,109 @@ void test_login_enforces_mfa_before_required_password_change_and_verify_recovers
     TEST_ASSERT_NULL(find_response_header(&res, "Set-Cookie"));
     http_response_free(&res);
 
+    // Supplying an invalid TOTP must be rejected as well; this guards against
+    // implementations that only check for field presence.
+    char totp_code[7], invalid_totp_code[7], invalid_totp_body[160];
+    current_test_totp_code(totp_code);
+    memcpy(invalid_totp_code, totp_code, sizeof(invalid_totp_code));
+    invalid_totp_code[0] = (char)('0' + (totp_code[0] - '0' + 1) % 10);
+
+    // Pick a numeric code that cannot match the accepted time window, including
+    // a nearby time-step rollover while this request is being prepared.
+    {
+        time_t now = time(NULL);
+        char step_code[7];
+        bool collision;
+        for (int digit = 1; digit <= 9; digit++) {
+            invalid_totp_code[0] = (char)('0' + (totp_code[0] - '0' + digit) % 10);
+            collision = false;
+            for (int dt = -60; dt <= 60; dt += 30) {
+                current_test_totp_code_at(now + dt, step_code);
+                if (strcmp(invalid_totp_code, step_code) == 0) {
+                    collision = true;
+                    break;
+                }
+            }
+            if (!collision) break;
+        }
+        TEST_ASSERT_FALSE(collision);
+    }
+
+    snprintf(invalid_totp_body, sizeof(invalid_totp_body),
+             "{\"username\":\"loginadmin\",\"password\":\"password123\",\"totp_code\":\"%s\"}",
+             invalid_totp_code);
+
+    http_request_init(&req);
+    req.method = HTTP_METHOD_POST;
+    safe_strcpy(req.path, "/api/auth/login", sizeof(req.path), 0);
+    safe_strcpy(req.client_ip, "127.0.0.1", sizeof(req.client_ip), 0);
+    safe_strcpy(req.user_agent, "GateTest", sizeof(req.user_agent), 0);
+    req.body = (void *)invalid_totp_body;
+    req.body_len = strlen(invalid_totp_body);
+    add_header(&req, "Content-Type", "application/json");
+
+    http_response_init(&res);
+    handle_auth_login(&req, &res);
+    TEST_ASSERT_EQUAL_INT(401, res.status_code);
+    TEST_ASSERT_NULL(find_response_header(&res, "Set-Cookie"));
+    http_response_free(&res);
+
+    // While TOTP is enabled, a valid second factor must still allow reaching
+    // the restricted session when password change is pending.
+    char body_with_totp[160];
+    current_test_totp_code(totp_code);
+    snprintf(body_with_totp, sizeof(body_with_totp),
+             "{\"username\":\"loginadmin\",\"password\":\"password123\",\"totp_code\":\"%s\"}",
+             totp_code);
+
+    http_request_init(&req);
+    req.method = HTTP_METHOD_POST;
+    safe_strcpy(req.path, "/api/auth/login", sizeof(req.path), 0);
+    safe_strcpy(req.client_ip, "127.0.0.1", sizeof(req.client_ip), 0);
+    safe_strcpy(req.user_agent, "GateTest", sizeof(req.user_agent), 0);
+    req.body = (void *)body_with_totp;
+    req.body_len = strlen(body_with_totp);
+    add_header(&req, "Content-Type", "application/json");
+
+    http_response_init(&res);
+    handle_auth_login(&req, &res);
+    TEST_ASSERT_EQUAL_INT(200, res.status_code);
+    char totp_token[128] = {0};
+    extract_session_token_from_response(&res, totp_token, sizeof(totp_token));
+    cJSON *totp_json = cJSON_Parse((const char *)res.body);
+    TEST_ASSERT_NOT_NULL(totp_json);
+    TEST_ASSERT_TRUE(cJSON_IsTrue(cJSON_GetObjectItem(totp_json, "must_change_password")));
+    cJSON_Delete(totp_json);
+    http_response_free(&res);
+
+    // Verify the exact TOTP-issued session is restricted: verify is allowed...
+    http_request_init(&req);
+    req.method = HTTP_METHOD_GET;
+    safe_strcpy(req.path, "/api/auth/verify", sizeof(req.path), 0);
+    safe_strcpy(req.client_ip, "127.0.0.1", sizeof(req.client_ip), 0);
+    safe_strcpy(req.user_agent, "GateTest", sizeof(req.user_agent), 0);
+    add_session_cookie(&req, totp_token);
+    http_response_init(&res);
+    handle_auth_verify(&req, &res);
+    TEST_ASSERT_EQUAL_INT(200, res.status_code);
+    cJSON *verify_json = cJSON_Parse((const char *)res.body);
+    TEST_ASSERT_NOT_NULL(verify_json);
+    TEST_ASSERT_TRUE(cJSON_IsTrue(cJSON_GetObjectItem(verify_json, "must_change_password")));
+    cJSON_Delete(verify_json);
+    http_response_free(&res);
+
+    // ...but settings access must be denied while password-change is pending.
+    http_request_init(&req);
+    req.method = HTTP_METHOD_GET;
+    safe_strcpy(req.path, "/api/settings", sizeof(req.path), 0);
+    safe_strcpy(req.client_ip, "127.0.0.1", sizeof(req.client_ip), 0);
+    safe_strcpy(req.user_agent, "GateTest", sizeof(req.user_agent), 0);
+    add_session_cookie(&req, totp_token);
+    http_response_init(&res);
+    handle_get_settings(&req, &res);
+    TEST_ASSERT_EQUAL_INT(401, res.status_code);
+    http_response_free(&res);
+
     // The bootstrap account this flag actually ships on has no TOTP, so it
     // reaches the restricted session directly.
     TEST_ASSERT_EQUAL_INT(0, db_auth_enable_totp(uid, false));
@@ -733,17 +998,8 @@ void test_login_enforces_mfa_before_required_password_change_and_verify_recovers
     TEST_ASSERT_NULL(cJSON_GetObjectItem(json, "totp_required"));
     cJSON_Delete(json);
 
-    const char *set_cookie = find_response_header(&res, "Set-Cookie");
-    TEST_ASSERT_NOT_NULL(set_cookie);
-    const char *token_start = strstr(set_cookie, "session=");
-    TEST_ASSERT_NOT_NULL(token_start);
-    token_start += strlen("session=");
-    const char *token_end = strchr(token_start, ';');
-    TEST_ASSERT_NOT_NULL(token_end);
     char token[128] = {0};
-    size_t token_len = (size_t)(token_end - token_start);
-    TEST_ASSERT_TRUE(token_len < sizeof(token));
-    memcpy(token, token_start, token_len);
+    extract_session_token_from_response(&res, token, sizeof(token));
     http_response_free(&res);
 
     http_request_init(&req);
@@ -796,6 +1052,61 @@ void test_check_admin_privileges_no_auth_returns_zero(void) {
     http_response_free(&res);
 }
 
+void test_check_admin_privileges_admin_user_returns_one(void) {
+    g_config.web_auth_enabled = true;
+
+    int64_t uid = 0;
+    TEST_ASSERT_EQUAL_INT(0, db_auth_create_user(
+        "privadmin", "password123", NULL, USER_ROLE_ADMIN, true, &uid));
+    char token[128] = {0};
+    TEST_ASSERT_EQUAL_INT(0, db_auth_create_session(
+        uid, "127.0.0.1", "GateTest", 3600, token, sizeof(token)));
+
+    http_request_t req;
+    http_request_init(&req);
+    req.method = HTTP_METHOD_GET;
+    safe_strcpy(req.path, "/api/settings", sizeof(req.path), 0);
+    safe_strcpy(req.client_ip, "127.0.0.1", sizeof(req.client_ip), 0);
+    safe_strcpy(req.user_agent, "GateTest", sizeof(req.user_agent), 0);
+    add_session_cookie(&req, token);
+
+    http_response_t res;
+    http_response_init(&res);
+
+    int rc = httpd_check_admin_privileges(&req, &res);
+    TEST_ASSERT_EQUAL_INT(1, rc);
+
+    http_response_free(&res);
+}
+
+void test_check_admin_privileges_non_admin_user_returns_zero_and_403(void) {
+    g_config.web_auth_enabled = true;
+
+    int64_t uid = 0;
+    TEST_ASSERT_EQUAL_INT(0, db_auth_create_user(
+        "privviewer", "password123", NULL, USER_ROLE_USER, true, &uid));
+    char token[128] = {0};
+    TEST_ASSERT_EQUAL_INT(0, db_auth_create_session(
+        uid, "127.0.0.1", "GateTest", 3600, token, sizeof(token)));
+
+    http_request_t req;
+    http_request_init(&req);
+    req.method = HTTP_METHOD_GET;
+    safe_strcpy(req.path, "/api/settings", sizeof(req.path), 0);
+    safe_strcpy(req.client_ip, "127.0.0.1", sizeof(req.client_ip), 0);
+    safe_strcpy(req.user_agent, "GateTest", sizeof(req.user_agent), 0);
+    add_session_cookie(&req, token);
+
+    http_response_t res;
+    http_response_init(&res);
+
+    int rc = httpd_check_admin_privileges(&req, &res);
+    TEST_ASSERT_EQUAL_INT(0, rc);
+    TEST_ASSERT_EQUAL_INT(403, res.status_code);
+
+    http_response_free(&res);
+}
+
 void test_sanitize_attachment_filename_removes_path_and_header_bytes(void) {
     char filename[64];
     httpd_sanitize_attachment_filename(
@@ -807,7 +1118,7 @@ void test_sanitize_attachment_filename_removes_path_and_header_bytes(void) {
     TEST_ASSERT_EQUAL_STRING("", filename);
 }
 
-void test_go2rtc_hls_session_is_credential_bound_and_followups_do_not_use_filename_as_camera(void) {
+void test_go2rtc_hls_session_is_ip_bound_when_auth_is_disabled_and_followups_do_not_use_filename_as_camera(void) {
     g_config.web_auth_enabled = false;
     stream_config_t stream;
     memset(&stream, 0, sizeof(stream));
@@ -1042,22 +1353,53 @@ void test_go2rtc_proxy_enforces_registered_methods_even_for_admins(void) {
     const char *paths[] = {
         "/go2rtc/api/streams", "/go2rtc/api/reload",
         "/go2rtc/api/stream.m3u8", "/go2rtc/api/frame.jpeg",
-        "/go2rtc/api/hls/segment.ts", "/go2rtc/api/webrtc"
+        "/go2rtc/api/hls/segment.ts", "/go2rtc/api/webrtc",
+        "/go2rtc/api/ws"
+    };
+    const char *allowed_methods[] = {
+        "GET", "POST", "GET", "GET", "GET", "POST", "GET"
     };
     const char *methods[] = {"GET", "POST", "PUT", "DELETE", "HEAD", "PATCH", "OPTIONS", ""};
     http_request_t req;
     http_request_init(&req);
     for (size_t i = 0; i < sizeof(paths) / sizeof(paths[0]); i++) {
         safe_strcpy(req.path, paths[i], sizeof(req.path), 0);
-        const char *allowed = i == 1 || i == 5 ? "POST" : "GET";
+        const char *allowed = allowed_methods[i];
+
+        safe_strcpy(req.method_str, allowed, sizeof(req.method_str), 0);
+        if (strcmp(paths[i], "/go2rtc/api/streams") == 0 ||
+            strcmp(paths[i], "/go2rtc/api/reload") == 0) {
+            req.query_string[0] = '\0';
+        } else if (strcmp(paths[i], "/go2rtc/api/hls/segment.ts") == 0) {
+            safe_strcpy(req.query_string, "id=test", sizeof(req.query_string), 0);
+        } else {
+            safe_strcpy(req.query_string, "src=test", sizeof(req.query_string), 0);
+        }
+        http_response_t allowed_res;
+        http_response_init(&allowed_res);
+        // A valid method reaches query/session authorization. The fixture has
+        // no stream or HLS session, so it need not be authorized here.
+        go2rtc_proxy_authorize_request(&req, &allowed_res);
+        TEST_ASSERT_NOT_EQUAL(405, allowed_res.status_code);
+        http_response_free(&allowed_res);
+
         for (size_t j = 0; j < sizeof(methods) / sizeof(methods[0]); j++) {
             if (strcmp(allowed, methods[j]) == 0) continue;
             safe_strcpy(req.method_str, methods[j], sizeof(req.method_str), 0);
             http_response_t res;
             http_response_init(&res);
             TEST_ASSERT_FALSE(go2rtc_proxy_authorize_request(&req, &res));
-            TEST_ASSERT_EQUAL_INT(405, res.status_code);
-            TEST_ASSERT_EQUAL_STRING(allowed, find_response_header(&res, "Allow"));
+            if (strcmp(methods[j], "OPTIONS") == 0) {
+                char expected_allow[32];
+                snprintf(expected_allow, sizeof(expected_allow), "%s, OPTIONS", allowed);
+                TEST_ASSERT_EQUAL_INT(204, res.status_code);
+                TEST_ASSERT_EQUAL_STRING(expected_allow, find_response_header(&res, "Allow"));
+                TEST_ASSERT_EQUAL_STRING(expected_allow,
+                                         find_response_header(&res, "Access-Control-Allow-Methods"));
+            } else {
+                TEST_ASSERT_EQUAL_INT(405, res.status_code);
+                TEST_ASSERT_EQUAL_STRING(allowed, find_response_header(&res, "Allow"));
+            }
             http_response_free(&res);
         }
     }
@@ -1130,12 +1472,35 @@ void test_percent_encoded_source_cannot_authorize_a_shorter_camera(void) {
 }
 
 int main(void) {
-    unlink(TEST_DB_PATH);
-    TEST_ASSERT_EQUAL_INT(0, init_database(TEST_DB_PATH));
-    TEST_ASSERT_EQUAL_INT(0, db_auth_init());
+    int rc;
+    char test_db_path[] = "/tmp/lightnvr_test_httpd_utils.XXXXXX";
+    int db_fd = mkstemp(test_db_path);
+    if (db_fd < 0) {
+        perror("mkstemp for test DB failed");
+        return 1;
+    }
+    close(db_fd);
+
+    rc = init_database(test_db_path);
+    if (rc != 0) {
+        fprintf(stderr, "init_database failed: %d\n", rc);
+        unlink(test_db_path);
+        return 1;
+    }
+
+    rc = db_auth_init();
+    if (rc != 0) {
+        fprintf(stderr, "db_auth_init failed: %d\n", rc);
+        shutdown_database();
+        unlink(test_db_path);
+        return 1;
+    }
 
     UNITY_BEGIN();
     RUN_TEST(test_parse_json_valid_body);
+    RUN_TEST(test_parse_json_valid_body_without_nul_terminator);
+    RUN_TEST(test_parse_json_ignores_bytes_beyond_body_len);
+    RUN_TEST(test_parse_json_rejects_truncated_body);
     RUN_TEST(test_parse_json_invalid_body_returns_null);
     RUN_TEST(test_parse_json_null_request_returns_null);
     RUN_TEST(test_parse_json_empty_body_returns_null);
@@ -1150,6 +1515,7 @@ int main(void) {
     RUN_TEST(test_get_effective_client_ip_uses_forwarded_for_from_trusted_proxy);
     RUN_TEST(test_get_effective_client_ip_uses_forwarded_for_from_comma_separated_trusted_proxies);
     RUN_TEST(test_get_effective_client_ip_ignores_forwarded_for_from_untrusted_proxy);
+    RUN_TEST(test_get_effective_client_ip_stops_at_untrusted_intermediary);
     RUN_TEST(test_get_session_token_valid_cookie);
     RUN_TEST(test_get_session_token_cookie_with_other_fields);
     RUN_TEST(test_get_session_token_no_cookie_header_returns_error);
@@ -1173,8 +1539,10 @@ int main(void) {
     RUN_TEST(test_login_enforces_mfa_before_required_password_change_and_verify_recovers_it);
     RUN_TEST(test_check_admin_privileges_auth_disabled_returns_one);
     RUN_TEST(test_check_admin_privileges_no_auth_returns_zero);
+    RUN_TEST(test_check_admin_privileges_admin_user_returns_one);
+    RUN_TEST(test_check_admin_privileges_non_admin_user_returns_zero_and_403);
     RUN_TEST(test_sanitize_attachment_filename_removes_path_and_header_bytes);
-    RUN_TEST(test_go2rtc_hls_session_is_credential_bound_and_followups_do_not_use_filename_as_camera);
+    RUN_TEST(test_go2rtc_hls_session_is_ip_bound_when_auth_is_disabled_and_followups_do_not_use_filename_as_camera);
     RUN_TEST(test_go2rtc_proxy_only_intercepts_supported_http_paths);
     RUN_TEST(test_go2rtc_proxy_rejects_traversal_with_a_valid_viewer_hls_session);
     RUN_TEST(test_webrtc_proxy_rejects_publishing_and_ambiguous_sources);
@@ -1182,6 +1550,6 @@ int main(void) {
     RUN_TEST(test_percent_encoded_source_cannot_authorize_a_shorter_camera);
     int result = UNITY_END();
     shutdown_database();
-    unlink(TEST_DB_PATH);
+    unlink(test_db_path);
     return result;
 }

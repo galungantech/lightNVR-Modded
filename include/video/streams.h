@@ -49,8 +49,9 @@ typedef struct {
 
 
 // Core streaming functions
-// Returns a borrowed pointer to an internal static config snapshot.
-// The caller must not free or retain this pointer beyond immediate use.
+/* Borrowed per-thread snapshot, valid until the next call on that thread or
+ * thread exit. The caller must not free it. Refresh failures may return an
+ * older snapshot; NULL means no usable snapshot is available. */
 config_t* get_streaming_config(void);
 void init_streaming_backend(void);
 void cleanup_streaming_backend(void);

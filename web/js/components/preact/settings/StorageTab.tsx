@@ -11,7 +11,7 @@ import { listFleetLocations, listFleetTags } from '../../../api/fleet.ts';
 import { useCallback, useState } from 'preact/hooks';
 import { useQuery } from '../../../query-client.ts';
 import { showStatusMessage } from '../ToastContainer.tsx';
-import { archiveTargetWithoutTrigger, referencedTargetUuids, targetIsRouted } from './storageTargetRouting.ts';
+import { archiveTargetWithoutTrigger, availableFallbackTargets, primaryPoolMemberIds, primaryTargetForPool, referencedTargetUuids, targetIsRouted } from './storageTargetRouting.ts';
 import { CollectionSelectorBuilder } from '../fleet/CollectionSelectorBuilder.tsx';
 import { ConfirmDialog } from '../common/ModalDialog.tsx';
 import type {
@@ -80,6 +80,7 @@ interface StoragePolicyEditorProps {
 }
 
 const ALL_SELECTOR = { version: 1, expression: { op: 'all' } };
+
 
 const EMPTY_TARGET = {
   target_type: 'filesystem', endpoint: '', region: '', bucket: '', credential_ref: '', archive_budget_gb: '0',
@@ -155,10 +156,10 @@ function targetToEditor(target: StorageTarget): StorageTargetEditorState {
     enabled: target.enabled,
     mount_required: target.mount_required,
     storage_class: target.storage_class,
-    reserve_gb: String(Math.round((Number(target.reserve_bytes) || 0) / (1024 ** 3) * 100) / 100),
+    reserve_gb: String((Number(target.reserve_bytes) || 0) / (1024 ** 3)),
     high_watermark_pct: String(target.high_watermark_pct),
     low_watermark_pct: String(target.low_watermark_pct),
-    migration_mbps: String(Math.round(((Number(target.migration_bandwidth_bps) || 0) * 8 / 1000000) * 100) / 100),
+    migration_mbps: String(((Number(target.migration_bandwidth_bps) || 0) * 8 / 1000000)),
     archival_window_start: minutesToTime(target.archival_window_start_minute),
     archival_window_end: minutesToTime(target.archival_window_end_minute),
   };
@@ -190,7 +191,7 @@ function StorageTargetEditor({ value, onChange, onCancel, onSave, busy, t }: Sto
             spellCheck={false} />
         </label>)}
         <label class="text-sm font-medium"><span class="block mb-1">{t('settings.archive.budget')}</span>
-          <input type="number" min="0" step="1" class="w-full p-2 border border-input rounded bg-background" value={value.archive_budget_gb}
+          <input type="number" min="0" step="any" class="w-full p-2 border border-input rounded bg-background" value={value.archive_budget_gb}
             onInput={(event) => set('archive_budget_gb', event.currentTarget.value)} disabled={busy} />
         </label>
         <p class="text-sm text-muted-foreground md:col-span-2">{t('settings.archive.connectionHelp')}</p>
@@ -215,7 +216,7 @@ function StorageTargetEditor({ value, onChange, onCancel, onSave, busy, t }: Sto
         </label>
         <label class="text-sm font-medium">
           <span class="block mb-1">{t('settings.storageTargets.reserveGb')}</span>
-          <input type="number" min="0" step="1" class="w-full p-2 border border-input rounded bg-background" value={value.reserve_gb} onInput={(event) => set('reserve_gb', event.currentTarget.value)} disabled={busy} />
+          <input type="number" min="0" step="any" class="w-full p-2 border border-input rounded bg-background" value={value.reserve_gb} onInput={(event) => set('reserve_gb', event.currentTarget.value)} disabled={busy} />
         </label>
         <div class="grid grid-cols-2 gap-3">
           <label class="text-sm font-medium">
@@ -229,7 +230,7 @@ function StorageTargetEditor({ value, onChange, onCancel, onSave, busy, t }: Sto
         </div>
         <label class="text-sm font-medium">
           <span class="block mb-1">{t('settings.storageTargets.migrationBandwidth')}</span>
-          <input type="number" min="0" step="0.5" class="w-full p-2 border border-input rounded bg-background" value={value.migration_mbps} onInput={(event) => set('migration_mbps', event.currentTarget.value)} disabled={busy} />
+          <input type="number" min="0" step="any" class="w-full p-2 border border-input rounded bg-background" value={value.migration_mbps} onInput={(event) => set('migration_mbps', event.currentTarget.value)} disabled={busy} />
           <span class="block mt-1 text-xs font-normal text-muted-foreground">{t('settings.storageTargets.migrationBandwidthHelp')}</span>
         </label>
         <div class="grid grid-cols-2 gap-3">
@@ -277,9 +278,13 @@ function StorageTargetsPanel({ canModifySettings, t }: StoragePanelProps) {
     const low = Number(editor!.low_watermark_pct);
     const high = Number(editor!.high_watermark_pct);
     const migrationMbps = Number(editor!.migration_mbps);
+    const reserveBytes = Math.round(reserveGb * 1024 ** 3);
+    const migrationBandwidthBps = Math.round(migrationMbps * 1000000 / 8);
+    const archiveBudgetGb = Number(editor!.archive_budget_gb || 0);
+    const archiveBudgetBytes = Math.round(archiveBudgetGb * 1024 ** 3);
     const windowStart = timeToMinutes(editor!.archival_window_start);
     const windowEnd = timeToMinutes(editor!.archival_window_end);
-    if (!Number.isFinite(reserveGb) || reserveGb < 0 || !Number.isFinite(low) || !Number.isFinite(high) || low < 0 || high >= 100 || low >= high || !Number.isFinite(migrationMbps) || migrationMbps < 0 || (migrationMbps > 0 && migrationMbps * 1000000 / 8 < 65536) || windowStart === null || windowEnd === null) {
+    if (!Number.isFinite(reserveGb) || reserveGb < 0 || !Number.isSafeInteger(reserveBytes) || !Number.isFinite(low) || !Number.isFinite(high) || low < 0 || high >= 100 || low >= high || !Number.isFinite(migrationMbps) || migrationMbps < 0 || !Number.isSafeInteger(migrationBandwidthBps) || (migrationMbps > 0 && migrationBandwidthBps < 65536) || !Number.isFinite(archiveBudgetGb) || archiveBudgetGb < 0 || !Number.isSafeInteger(archiveBudgetBytes) || windowStart === null || windowEnd === null) {
       showStatusMessage(t('settings.storageTargets.invalidThresholds'), 'error');
       return;
     }
@@ -289,16 +294,16 @@ function StorageTargetsPanel({ canModifySettings, t }: StoragePanelProps) {
         target_type: editor!.target_type || 'filesystem',
         endpoint: (editor!.endpoint || '').trim(), region: (editor!.region || '').trim(),
         bucket: (editor!.bucket || '').trim(), credential_ref: (editor!.credential_ref || '').trim(),
-        archive_budget_bytes: Math.round(Number(editor!.archive_budget_gb || 0) * 1024 ** 3),
+        archive_budget_bytes: archiveBudgetBytes,
         name: editor!.name.trim(),
         root_path: editor!.root_path.trim(),
         enabled: editor!.enabled,
         mount_required: editor!.mount_required,
         storage_class: editor!.storage_class,
-        reserve_bytes: Math.round(reserveGb * (1024 ** 3)),
+        reserve_bytes: reserveBytes,
         low_watermark_pct: low,
         high_watermark_pct: high,
-        migration_bandwidth_bps: Math.round(migrationMbps * 1000000 / 8),
+        migration_bandwidth_bps: migrationBandwidthBps,
         archival_window_start_minute: windowStart,
         archival_window_end_minute: windowEnd,
       };
@@ -365,7 +370,7 @@ function StorageTargetsPanel({ canModifySettings, t }: StoragePanelProps) {
       <div class="rounded-md border border-blue-300/60 bg-blue-50/70 dark:bg-blue-950/20 px-3 py-2 text-sm mt-4">
         {t('settings.storageTargets.foundationNotice')}
       </div>
-      {editor && <div class="mt-4"><StorageTargetEditor value={editor} onChange={setEditor} onCancel={() => setEditor(null)} onSave={saveTarget} busy={busyKey === (editor.uuid || 'new')} t={t} /></div>}
+      {editor && <div class="mt-4"><StorageTargetEditor value={editor} onChange={setEditor} onCancel={() => setEditor(null)} onSave={saveTarget} busy={Boolean(busyKey)} t={t} /></div>}
       {isLoading && <p class="py-8 text-center text-sm text-muted-foreground">{t('common.loading')}</p>}
       {isError && <div class="py-6 text-center"><p class="text-sm text-[hsl(var(--danger))]">{error?.message || t('settings.storageTargets.loadError')}</p><button type="button" class="btn-secondary mt-3" onClick={refetch as () => unknown}>{t('common.retry')}</button></div>}
       {!isLoading && !isError && <div class="divide-y divide-border mt-4">
@@ -388,7 +393,7 @@ function StorageTargetsPanel({ canModifySettings, t }: StoragePanelProps) {
                   {target.mount_required && <p class="text-xs mt-1 text-muted-foreground">{t('settings.storageTargets.mountGuard')}: <span class="font-mono">{target.mount_guard_path || t('settings.storageTargets.mountPending')}</span></p>}
                   <dl class="grid grid-cols-2 lg:grid-cols-4 gap-3 mt-3 text-sm">
                     <div><dt class="text-xs uppercase tracking-wide text-muted-foreground">{t('settings.storageTargets.capacity')}</dt><dd>{objectStorage ? t('common.unknown') : formatBytes(health.capacity_bytes)}</dd></div>
-                    <div><dt class="text-xs uppercase tracking-wide text-muted-foreground">{t('settings.storageTargets.available')}</dt><dd>{objectStorage ? t('common.unknown') : `${formatBytes(health.available_bytes)} (${Math.max(0, 100 - (Number(health.used_pct) || 0)).toFixed(1)}%)`}</dd></div>
+                    <div><dt class="text-xs uppercase tracking-wide text-muted-foreground">{t('settings.storageTargets.available')}</dt><dd>{objectStorage ? t('common.unknown') : `${formatBytes(health.available_bytes)} (${health.used_pct != null && Number.isFinite(Number(health.used_pct)) ? Math.max(0, 100 - Number(health.used_pct)).toFixed(1) + '%' : t('common.unknown')})`}</dd></div>
                     <div><dt class="text-xs uppercase tracking-wide text-muted-foreground">{t('settings.storageTargets.recordings')}</dt><dd>{Number(target.recording_count || 0).toLocaleString()} · {formatBytes(target.recording_bytes)}</dd><dd class="text-xs text-muted-foreground">{t('settings.storageTargets.replicas', { count: Number(target.replica_count || 0).toLocaleString(), bytes: formatBytes(target.replica_bytes) })}</dd></div>
                     <div><dt class="text-xs uppercase tracking-wide text-muted-foreground">{t(objectStorage ? 'settings.archive.budget' : 'settings.storageTargets.reserve')}</dt><dd>{objectStorage ? (target.archive_budget_bytes ? formatBytes(target.archive_budget_bytes) : '—') : formatBytes(target.reserve_bytes)}</dd></div>
                   </dl>
@@ -432,12 +437,12 @@ function StoragePoolsPanel({ canModifySettings, t }: StoragePanelProps) {
   const targets = targetsQuery.data?.targets || [];
   const targetNames = new Map(targets.map((target) => [target.uuid, target.name]));
   const openNew = () => setEditor({ name: '', strategy: 'most_free', enabled: true, members: [] });
-  const openEdit = (pool: StoragePool) => setEditor({ ...pool, members: (pool.members || []).map((member) => member.target_uuid) });
-  const toggleMember = (uuid: string) => setEditor((current) => ({ ...current!, members: current!.members.includes(uuid) ? current!.members.filter((item) => item !== uuid) : [...current!.members, uuid] }));
+  const openEdit = (pool: StoragePool) => setEditor({ ...pool, members: (pool.members || []).map((member, position) => ({ target_uuid: member.target_uuid, position, weight: member.weight ?? 1 })) });
+  const toggleMember = (uuid: string) => setEditor((current) => ({ ...current!, members: current!.members.some((member) => member.target_uuid === uuid) ? current!.members.filter((member) => member.target_uuid !== uuid) : [...current!.members, { target_uuid: uuid, position: current!.members.length, weight: 1 }] }));
   const save = async () => {
     setBusy(true);
     try {
-      const payload: StoragePoolPayload = { name: editor!.name.trim(), strategy: editor!.strategy, enabled: editor!.enabled, members: editor!.members.map((target_uuid, position) => ({ target_uuid, position, weight: 1 })) };
+      const payload: StoragePoolPayload = { name: editor!.name.trim(), strategy: editor!.strategy, enabled: editor!.enabled, members: editor!.members.map((member, position) => ({ target_uuid: member.target_uuid, position, weight: member.weight ?? 1 })) };
       if (editor!.uuid) payload.revision = editor!.revision;
       await storageJSON(editor!.uuid ? `/api/storage-pools/${encodeURIComponent(editor!.uuid)}` : '/api/storage-pools', { method: editor!.uuid ? 'PUT' : 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload), timeout: 20000, retries: 0 });
       await poolsQuery.refetch();
@@ -459,7 +464,7 @@ function StoragePoolsPanel({ canModifySettings, t }: StoragePanelProps) {
     <div class="flex items-start justify-between gap-3 pb-3 border-b border-border"><div><h3 class="text-lg font-semibold">{t('settings.storagePools.title')}</h3><p class="text-sm text-muted-foreground mt-1">{t('settings.storagePools.description')}</p></div>{canModifySettings && <button type="button" class="btn-primary" onClick={openNew} disabled={!!editor || targets.length === 0}>{t('settings.storagePools.add')}</button>}</div>
     {editor && <div class="rounded-lg border border-primary/40 bg-primary/5 p-4 mt-4 space-y-4">
       <div class="grid grid-cols-1 md:grid-cols-2 gap-4"><label class="text-sm font-medium"><span class="block mb-1">{t('common.name')}</span><input class="w-full p-2 border border-input rounded bg-background" value={editor.name} onInput={(event) => setEditor({ ...editor, name: event.currentTarget.value })} disabled={busy} /></label><label class="text-sm font-medium"><span class="block mb-1">{t('settings.storagePools.strategy')}</span><select class="w-full p-2 border border-input rounded bg-background" value={editor.strategy} onChange={(event) => setEditor({ ...editor, strategy: event.currentTarget.value })} disabled={busy}><option value="most_free">{t('settings.storagePools.mostFree')}</option><option value="round_robin">{t('settings.storagePools.roundRobin')}</option><option value="priority">{t('settings.storagePools.priority')}</option></select></label></div>
-      <fieldset><legend class="text-sm font-semibold mb-2">{t('settings.storagePools.members')}</legend><div class="grid grid-cols-1 md:grid-cols-2 gap-2">{targets.map((target) => <label key={target.uuid} class="touch-target flex items-center gap-2 text-sm"><input type="checkbox" checked={editor.members.includes(target.uuid)} onChange={() => toggleMember(target.uuid)} disabled={busy} />{target.name}</label>)}</div></fieldset>
+      <fieldset><legend class="text-sm font-semibold mb-2">{t('settings.storagePools.members')}</legend><div class="grid grid-cols-1 md:grid-cols-2 gap-2">{targets.map((target) => <label key={target.uuid} class="touch-target flex items-center gap-2 text-sm"><input type="checkbox" checked={editor.members.some((member) => member.target_uuid === target.uuid)} onChange={() => toggleMember(target.uuid)} disabled={busy} />{target.name}</label>)}</div></fieldset>
       <label class="touch-target flex items-center gap-2 text-sm font-medium"><input type="checkbox" checked={editor.enabled} onChange={(event) => setEditor({ ...editor, enabled: event.currentTarget.checked })} disabled={busy} />{t('settings.storagePools.enabled')}</label>
       <div class="flex justify-end gap-2"><button type="button" class="btn-secondary" onClick={() => setEditor(null)} disabled={busy}>{t('common.cancel')}</button><button type="button" class="btn-primary" onClick={save} disabled={busy || !editor.name.trim() || editor.members.length === 0}>{busy ? t('common.saving') : t('common.saveChanges')}</button></div>
     </div>}
@@ -556,7 +561,12 @@ function StorageMigrationJobsPanel({ t }: StorageTranslateProps) {
               </div>
               <div class="w-full lg:w-56">
                 <div class="mb-1 flex justify-between text-xs text-muted-foreground"><span>{formatBytes(job.bytes_copied)} / {formatBytes(job.bytes_total)}</span><span>{progress}%</span></div>
-                <div class="h-2 overflow-hidden rounded-full bg-muted"><div class="h-full bg-[hsl(var(--primary))] transition-[width]" style={{ width: `${progress}%` }} /></div>
+                <progress
+                  class="h-2 w-full overflow-hidden rounded-full bg-muted"
+                  value={progress}
+                  max={100}
+                  aria-label={t('settings.storageMigrations.recording', { id: job.recording_id })}
+                />
                 <div class="flex justify-end gap-2 mt-2">
                   {['queued', 'copying', 'verifying', 'committing', 'retry_wait'].includes(job.state) && <button type="button" class="btn-secondary" disabled={!!busyKey || job.cancel_requested} onClick={() => actOnJob(job, 'cancel')}>{job.cancel_requested ? t('settings.storageMigrations.cancelling') : t('common.cancel')}</button>}
                   {['failed', 'cancelled'].includes(job.state) && <button type="button" class="btn-secondary" disabled={!!busyKey} onClick={() => actOnJob(job, 'retry')}>{t('common.retry')}</button>}
@@ -573,7 +583,7 @@ function StorageMigrationJobsPanel({ t }: StorageTranslateProps) {
 function StoragePolicyEditor({ value, targets, pools, onChange, onSelectorChange, onCancel, onPreview, onSave, busy, previewing, saving, locations, tags, t }: StoragePolicyEditorProps) {
   const set = (key: keyof StoragePolicyEditorState, next: string | boolean) => onChange({ ...value, [key]: next });
   const captureTargets = targets.filter((target) => target.target_type !== 's3');
-  const fallbackTargets = captureTargets.filter((target) => target.uuid !== value.primary_target_uuid);
+  const fallbackTargets = availableFallbackTargets(value.primary_target_uuid, value.primary_pool_uuid || '', pools, targets);
   const invalidFallback = value.fallback_mode === 'target' && !value.fallback_target_uuid;
   return (
     <div class="rounded-lg border border-primary/40 bg-primary/5 p-4 mt-4 space-y-4">
@@ -581,8 +591,15 @@ function StoragePolicyEditor({ value, targets, pools, onChange, onSelectorChange
       <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
         <label class="text-sm font-medium"><span class="block mb-1">{t('common.name')}</span><input class="w-full p-2 border border-input rounded bg-background" maxLength={127} value={value.name} onInput={(event) => set('name', event.currentTarget.value)} disabled={busy} /></label>
         <label class="text-sm font-medium"><span class="block mb-1">{t('settings.storagePolicies.priority')}</span><input type="number" min="-1000000" max="1000000" step="1" class="w-full p-2 border border-input rounded bg-background" value={value.priority} onInput={(event) => set('priority', event.currentTarget.value)} disabled={busy} /></label>
-        <label class="text-sm font-medium"><span class="block mb-1">{t('settings.storagePolicies.primary')}</span><select class="w-full p-2 border border-input rounded bg-background" value={value.primary_target_uuid} onChange={(event) => { const primary = event.currentTarget.value; onChange({ ...value, primary_target_uuid: primary, fallback_target_uuid: value.fallback_target_uuid === primary ? '' : value.fallback_target_uuid }); }} disabled={busy}>{captureTargets.map((target) => <option key={target.uuid} value={target.uuid}>{target.name}{target.enabled ? '' : ` — ${t('settings.storagePolicies.disabledTarget')}`}</option>)}</select></label>
-        <label class="text-sm font-medium"><span class="block mb-1">{t('settings.storagePolicies.primaryPool')}</span><select class="w-full p-2 border border-input rounded bg-background" value={value.primary_pool_uuid || ''} onChange={(event) => set('primary_pool_uuid', event.currentTarget.value)} disabled={busy}><option value="">{t('settings.storagePolicies.exactTarget')}</option>{pools.map((pool) => <option key={pool.uuid} value={pool.uuid}>{pool.name}</option>)}</select></label>
+        <label class="text-sm font-medium"><span class="block mb-1">{t('settings.storagePolicies.primary')}</span><select class="w-full p-2 border border-input rounded bg-background" value={value.primary_target_uuid} onChange={(event) => { const primary = event.currentTarget.value; onChange({ ...value, primary_target_uuid: primary, fallback_target_uuid: value.fallback_target_uuid === primary ? '' : value.fallback_target_uuid, migration_target_uuid: value.migration_target_uuid === primary ? '' : value.migration_target_uuid }); }} disabled={busy || !!value.primary_pool_uuid}>{captureTargets.map((target) => <option key={target.uuid} value={target.uuid}>{target.name}{target.enabled ? '' : ` — ${t('settings.storagePolicies.disabledTarget')}`}</option>)}</select></label>
+        <label class="text-sm font-medium"><span class="block mb-1">{t('settings.storagePolicies.primaryPool')}</span><select class="w-full p-2 border border-input rounded bg-background" value={value.primary_pool_uuid || ''} onChange={(event) => {
+          const poolUuid = event.currentTarget.value;
+          const members = primaryPoolMemberIds(poolUuid, pools, targets);
+          const primary = primaryTargetForPool(value.primary_target_uuid, poolUuid, pools, targets);
+          onChange({ ...value, primary_pool_uuid: poolUuid, primary_target_uuid: primary,
+            fallback_target_uuid: members.includes(value.fallback_target_uuid) || value.fallback_target_uuid === primary ? '' : value.fallback_target_uuid,
+            migration_target_uuid: value.migration_target_uuid === primary ? '' : value.migration_target_uuid });
+        }} disabled={busy}><option value="">{t('settings.storagePolicies.exactTarget')}</option>{pools.map((pool) => <option key={pool.uuid} value={pool.uuid}>{pool.name}</option>)}</select></label>
         <label class="text-sm font-medium"><span class="block mb-1">{t('settings.storagePolicies.fallback')}</span><select class="w-full p-2 border border-input rounded bg-background" value={value.fallback_mode} onChange={(event) => { const mode = event.currentTarget.value; onChange({ ...value, fallback_mode: mode, fallback_target_uuid: mode === 'target' ? value.fallback_target_uuid : '' }); }} disabled={busy}><option value="default">{t('settings.storagePolicies.fallbackDefault')}</option><option value="target">{t('settings.storagePolicies.fallbackTarget')}</option><option value="pause">{t('settings.storagePolicies.fallbackPause')}</option><option value="fail">{t('settings.storagePolicies.fallbackFail')}</option></select></label>
         {value.fallback_mode === 'target' && <label class="text-sm font-medium md:col-start-2"><span class="block mb-1">{t('settings.storagePolicies.namedFallback')}</span><select class="w-full p-2 border border-input rounded bg-background" value={value.fallback_target_uuid} onChange={(event) => set('fallback_target_uuid', event.currentTarget.value)} disabled={busy}><option value="">{t('settings.storagePolicies.chooseTarget')}</option>{fallbackTargets.map((target) => <option key={target.uuid} value={target.uuid}>{target.name}{target.enabled ? '' : ` — ${t('settings.storagePolicies.disabledTarget')}`}</option>)}</select></label>}
         <div class="md:col-span-2 grid grid-cols-1 sm:grid-cols-3 gap-3"><label class="text-sm font-medium"><span class="block mb-1">{t('settings.storagePolicies.minimumDays')}</span><input type="number" min="0" max="36500" class="w-full p-2 border border-input rounded bg-background" value={value.minimum_retention_days} onInput={(event) => set('minimum_retention_days', event.currentTarget.value)} disabled={busy} /></label><label class="text-sm font-medium"><span class="block mb-1">{t('settings.storagePolicies.desiredDays')}</span><input type="number" min="0" max="36500" class="w-full p-2 border border-input rounded bg-background" value={value.desired_retention_days} onInput={(event) => set('desired_retention_days', event.currentTarget.value)} disabled={busy} /></label><label class="text-sm font-medium"><span class="block mb-1">{t('settings.storagePolicies.maximumDays')}</span><input type="number" min="0" max="36500" class="w-full p-2 border border-input rounded bg-background" value={value.maximum_retention_days} onInput={(event) => set('maximum_retention_days', event.currentTarget.value)} disabled={busy} /></label></div>
@@ -608,7 +625,9 @@ function StoragePolicyEditor({ value, targets, pools, onChange, onSelectorChange
           <p class="text-xs text-muted-foreground md:col-span-2">{t('settings.archive.policyHelp')}</p>
         </div>
       </fieldset>
-      <div><h5 class="text-sm font-semibold mb-2">{t('settings.storagePolicies.selector')}</h5><CollectionSelectorBuilder key={value.uuid || 'new-storage-policy'} initialSelector={value.selector || ALL_SELECTOR} locations={locations} tags={tags} allowCameraSelection idPrefix={`storage-policy-${value.uuid || 'new'}`} onChange={onSelectorChange} t={t} /></div>
+      <fieldset disabled={busy}>
+        <div><h5 class="text-sm font-semibold mb-2">{t('settings.storagePolicies.selector')}</h5><CollectionSelectorBuilder key={value.uuid || 'new-storage-policy'} initialSelector={value.selector || ALL_SELECTOR} locations={locations} tags={tags} allowCameraSelection idPrefix={`storage-policy-${value.uuid || 'new'}`} onChange={onSelectorChange} t={t} /></div>
+      </fieldset>
       {value.selector_error && <p class="text-sm text-[hsl(var(--danger))]">{value.selector_error}</p>}
       {value.preview && <div class={`rounded-md border px-3 py-3 text-sm ${value.preview.conflict_policy_count > 0 ? 'border-amber-400/70 bg-amber-50/70 dark:bg-amber-950/20' : 'border-emerald-400/60 bg-emerald-50/70 dark:bg-emerald-950/20'}`}>
         <p class="font-semibold">{t('settings.storagePolicies.previewSummary', { matched: value.preview.matched_camera_count, effective: value.preview.effective_camera_count })}</p>
@@ -634,6 +653,7 @@ function StoragePoliciesPanel({ canModifySettings, t }: StoragePanelProps) {
   const [applyPreview, setApplyPreview] = useState<StoragePolicyApplyPreview | null>(null);
   const applyExisting = async (policy: StoragePolicy, preview: boolean) => {
     setBusyKey(policy.uuid);
+    if (preview) setApplyPreview(null);
     try {
       const result = await storageJSON<StoragePolicyApplyResult>(`/api/storage-policies/${policy.uuid}/apply`, {
         method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ revision: policy.revision, preview }), retries: 0,
@@ -654,7 +674,14 @@ function StoragePoliciesPanel({ canModifySettings, t }: StoragePanelProps) {
   const updateEditor = useCallback((next: StoragePolicyEditorState) => setEditor({ ...next, preview: null, preview_key: '', preview_request_key: '' }), []);
 
   const openNew = () => setEditor({ name: '', enabled: true, priority: '100', selector: ALL_SELECTOR, selector_error: '', primary_target_uuid: targets.find((target) => target.is_default)?.uuid || targets[0]?.uuid || '', primary_pool_uuid: '', fallback_mode: 'default', fallback_target_uuid: '', minimum_retention_days: '0', desired_retention_days: '0', maximum_retention_days: '0', required_copy_count: '1', replication_pool_uuid: '', migration_after_days: '0', migration_target_uuid: '', archive_after_seconds: '-1', hot_residency_seconds: '-1', archive_protected: false, archive_on_pressure: false, pressure_priority: '100', preview: null });
-  const openEdit = (policy: StoragePolicy) => setEditor({ ...policy, priority: String(policy.priority), primary_pool_uuid: policy.primary_pool_uuid || '', fallback_target_uuid: policy.fallback_target_uuid || '', minimum_retention_days: String(policy.minimum_retention_days || 0), desired_retention_days: String(policy.desired_retention_days || 0), maximum_retention_days: String(policy.maximum_retention_days || 0), required_copy_count: String(policy.required_copy_count || 1), replication_pool_uuid: policy.replication_pool_uuid || '', migration_after_days: String(policy.migration_after_days || 0), migration_target_uuid: policy.migration_target_uuid || '', pressure_priority: String(policy.pressure_priority ?? 100), selector_error: '', preview: null });
+  const openEdit = (policy: StoragePolicy) => {
+    const poolUuid = policy.primary_pool_uuid || '';
+    const primary = primaryTargetForPool(policy.primary_target_uuid, poolUuid, pools, targets);
+    const members = primaryPoolMemberIds(poolUuid, pools, targets);
+    const fallback = policy.fallback_target_uuid || '';
+    setEditor({ ...policy, priority: String(policy.priority), primary_target_uuid: primary, primary_pool_uuid: poolUuid,
+      fallback_target_uuid: members.includes(fallback) || fallback === primary ? '' : fallback, minimum_retention_days: String(policy.minimum_retention_days || 0), desired_retention_days: String(policy.desired_retention_days || 0), maximum_retention_days: String(policy.maximum_retention_days || 0), required_copy_count: String(policy.required_copy_count || 1), replication_pool_uuid: policy.replication_pool_uuid || '', migration_after_days: String(policy.migration_after_days || 0), migration_target_uuid: policy.migration_target_uuid || '', pressure_priority: String(policy.pressure_priority ?? 100), selector_error: '', preview: null });
+  };
   const policyPayload = (): StoragePolicyPayload | null => {
     const priority = Number(editor!.priority);
     if (!Number.isInteger(priority) || priority < -1000000 || priority > 1000000) {
@@ -662,7 +689,7 @@ function StoragePoliciesPanel({ canModifySettings, t }: StoragePanelProps) {
       return null;
     }
     const minimum = Number(editor!.minimum_retention_days); const desired = Number(editor!.desired_retention_days); const maximum = Number(editor!.maximum_retention_days); const copies = Number(editor!.required_copy_count); const migrationAfter = Number(editor!.migration_after_days); const pressurePriority = Number(editor!.pressure_priority);
-    if (![minimum, desired, maximum, copies, migrationAfter, pressurePriority].every(Number.isInteger) || minimum < 0 || (desired > 0 && desired < minimum) || (maximum > 0 && ((desired > 0 && desired > maximum) || minimum > maximum)) || copies < 1 || copies > 8 || (copies > 1 && !editor!.replication_pool_uuid) || migrationAfter < 0 || (migrationAfter > 0 && !editor!.migration_target_uuid)) {
+    if (![minimum, desired, maximum, copies, migrationAfter, pressurePriority].every(Number.isInteger) || minimum < 0 || desired < 0 || maximum < 0 || (desired > 0 && desired < minimum) || (maximum > 0 && ((desired > 0 && desired > maximum) || minimum > maximum)) || copies < 1 || copies > 8 || (copies > 1 && !editor!.replication_pool_uuid) || migrationAfter < 0 || (migrationAfter > 0 && !editor!.migration_target_uuid)) {
       showStatusMessage(t('settings.storagePolicies.invalidLifecycle'), 'error');
       return null;
     }
@@ -672,7 +699,20 @@ function StoragePoliciesPanel({ canModifySettings, t }: StoragePanelProps) {
       showStatusMessage(t('settings.storagePolicies.archiveNoTrigger'), 'error', 9000);
       return null;
     }
-    const payload: StoragePolicyPayload = { name: editor!.name.trim(), enabled: editor!.enabled, priority, selector: editor!.selector, primary_target_uuid: editor!.primary_target_uuid, primary_pool_uuid: editor!.primary_pool_uuid || null, fallback_mode: editor!.fallback_mode, fallback_target_uuid: editor!.fallback_mode === 'target' ? editor!.fallback_target_uuid : null, minimum_retention_days: minimum, desired_retention_days: desired, maximum_retention_days: maximum, required_copy_count: copies, replication_pool_uuid: copies > 1 ? editor!.replication_pool_uuid : null, migration_after_days: migrationAfter, migration_target_uuid: editor!.migration_target_uuid || null, archive_after_seconds: Number(editor!.archive_after_seconds ?? -1), hot_residency_seconds: Number(editor!.hot_residency_seconds ?? -1), archive_protected: !!editor!.archive_protected, archive_on_pressure: !!editor!.archive_on_pressure, pressure_priority: pressurePriority };
+    const archiveAfterSeconds = editor!.archive_after_seconds === '' ? -1 : Number(editor!.archive_after_seconds ?? -1);
+    const hotResidencySeconds = editor!.hot_residency_seconds === '' ? -1 : Number(editor!.hot_residency_seconds ?? -1);
+    if (![archiveAfterSeconds, hotResidencySeconds].every((value) => Number.isInteger(value) && value >= -1 && value <= 2147483647)) {
+      showStatusMessage(t('settings.storagePolicies.invalidLifecycle'), 'error');
+      return null;
+    }
+    const primaryTargetUuid = primaryTargetForPool(editor!.primary_target_uuid, editor!.primary_pool_uuid || '', pools, targets);
+    const primaryPoolMembers = primaryPoolMemberIds(editor!.primary_pool_uuid || '', pools, targets);
+    if (editor!.fallback_mode === 'target' &&
+        (editor!.fallback_target_uuid === primaryTargetUuid || primaryPoolMembers.includes(editor!.fallback_target_uuid))) {
+      showStatusMessage(t('settings.storagePolicies.fallbackOutsidePrimaryPool'), 'error');
+      return null;
+    }
+    const payload: StoragePolicyPayload = { name: editor!.name.trim(), enabled: editor!.enabled, priority, selector: editor!.selector, primary_target_uuid: primaryTargetUuid, primary_pool_uuid: editor!.primary_pool_uuid || null, fallback_mode: editor!.fallback_mode, fallback_target_uuid: editor!.fallback_mode === 'target' ? editor!.fallback_target_uuid : null, minimum_retention_days: minimum, desired_retention_days: desired, maximum_retention_days: maximum, required_copy_count: copies, replication_pool_uuid: copies > 1 ? editor!.replication_pool_uuid : null, migration_after_days: migrationAfter, migration_target_uuid: editor!.migration_target_uuid || null, archive_after_seconds: archiveAfterSeconds, hot_residency_seconds: hotResidencySeconds, archive_protected: !!editor!.archive_protected, archive_on_pressure: !!editor!.archive_on_pressure, pressure_priority: pressurePriority };
     if (editor!.uuid) { payload.uuid = editor!.uuid; payload.revision = editor!.revision; }
     return payload;
   };
@@ -783,7 +823,7 @@ export function StorageTab({ settings, handleInputChange, canModifySettings, t }
         </div>
         <div data-setting-label={t('settings.hlsStoragePath')} class="setting grid grid-cols-1 md:grid-cols-3 gap-4 items-center mb-4">
           <label for="setting-storage-path-hls" class="font-medium">{t('settings.hlsStoragePath')}</label>
-          <div class="col-span-2">
+          <div class="md:col-span-2">
             <input
               type="text"
               id="setting-storage-path-hls"
@@ -798,7 +838,7 @@ export function StorageTab({ settings, handleInputChange, canModifySettings, t }
         </div>
         <div data-setting-label={t('settings.recordingDirectoryFormat')} class="setting grid grid-cols-1 md:grid-cols-3 gap-4 items-center mb-4">
           <label for="setting-mp4-directory-format" class="font-medium">{t('settings.recordingDirectoryFormat')}</label>
-          <div class="col-span-2">
+          <div class="md:col-span-2">
             <select
               id="setting-mp4-directory-format"
               name="mp4DirectoryFormat"
@@ -822,6 +862,7 @@ export function StorageTab({ settings, handleInputChange, canModifySettings, t }
               id="setting-max-storage"
               name="maxStorage"
               min="0"
+              step="any"
               class="p-2 border border-input rounded bg-background text-foreground w-full max-w-md disabled:opacity-60 disabled:cursor-not-allowed"
               value={settings.maxStorage}
               onChange={handleInputChange}
