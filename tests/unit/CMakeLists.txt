@@ -333,16 +333,21 @@ target_link_options(test_storage_reconcile_incomplete PRIVATE
 set_tests_properties(test_storage_reconcile_incomplete PROPERTIES TIMEOUT 60)
 add_layer2_test(test_storage_target_pressure_cleanup CI_UNIT)
 add_layer2_test(test_storage_migration CI_UNIT)
+target_link_options(test_storage_migration PRIVATE -Wl,--wrap=sqlite3_prepare_v2)
 add_layer2_test(test_storage_migration_publication CI_UNIT CI_SANITIZER)
-target_link_options(test_storage_migration_publication PRIVATE -Wl,--wrap=lstat -Wl,--wrap=syscall -Wl,--wrap=unlink -Wl,--wrap=db_storage_migration_update_progress -Wl,--wrap=db_storage_migration_commit_location)
+target_link_options(test_storage_migration_publication PRIVATE -Wl,--wrap=lstat -Wl,--wrap=syscall -Wl,--wrap=unlinkat -Wl,--wrap=open -Wl,--wrap=openat -Wl,--wrap=fstat -Wl,--wrap=fstatat -Wl,--wrap=fsync -Wl,--wrap=read -Wl,--wrap=pthread_join -Wl,--wrap=pthread_cond_wait -Wl,--wrap=db_storage_migration_update_progress -Wl,--wrap=db_storage_migration_commit_location -Wl,--wrap=db_storage_migration_clear_staging -Wl,--wrap=db_storage_migration_refresh_source_ctime -Wl,--wrap=storage_deletion_process_one)
 set_tests_properties(test_storage_migration_publication PROPERTIES TIMEOUT 30)
 add_layer2_test(test_storage_deletion_ledger)   # Layer 2: deletion ledger scoping, pruning, indexes
+target_link_options(test_storage_deletion_ledger PRIVATE -Wl,--wrap=access)
 if(ENABLE_S3_ARCHIVE)
     add_layer2_test(test_storage_archive CI_UNIT)
     target_link_options(test_storage_archive PRIVATE "-Wl,--wrap=uv_timer_start"
-        "-Wl,--wrap=db_open_readonly_connection")
+        "-Wl,--wrap=db_open_readonly_connection" "-Wl,--wrap=fstat"
+        "-Wl,--wrap=db_storage_migration_bind_staging" "-Wl,--wrap=fdopen"
+        "-Wl,--wrap=storage_s3_verify" "-Wl,--wrap=storage_s3_probe")
 endif()
 add_layer2_test(test_db_detections CI_UNIT CI_SANITIZER)
+target_link_options(test_db_detections PRIVATE -Wl,--wrap=sqlite3_step)
 add_layer2_test(test_db_zones CI_UNIT CI_SANITIZER)
 add_layer2_test(test_api_handlers_zones CI_UNIT)
 target_link_options(test_api_handlers_zones PRIVATE

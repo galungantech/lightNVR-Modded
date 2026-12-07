@@ -874,6 +874,12 @@ pub unsafe extern "C" fn get_detections_from_db_time_range(
         ::core::mem::size_of::<detection_result_t>(),
     );
     pthread_mutex_lock(db_mutex);
+    if max_age > 0 as uint64_t && (start_time > 0 as time_t || end_time > 0 as time_t) {
+        let mut cutoff_time: time_t = time(::core::ptr::null_mut::<time_t>()) - max_age as time_t;
+        if start_time <= 0 as time_t || start_time < cutoff_time {
+            start_time = cutoff_time;
+        }
+    }
     let mut sql: [::core::ffi::c_char; 2048] = [0; 2048];
     if start_time > 0 as time_t && end_time > 0 as time_t {
         _log_message_ctx(
@@ -1023,7 +1029,7 @@ pub unsafe extern "C" fn get_detections_from_db_time_range(
         sqlite3_bind_int64(stmt, 2 as ::core::ffi::c_int, end_time as sqlite3_int64);
         sqlite3_bind_int(stmt, 3 as ::core::ffi::c_int, MAX_DETECTIONS);
     } else if max_age > 0 as uint64_t {
-        let mut cutoff_time: time_t = time(::core::ptr::null_mut::<time_t>()) - max_age as time_t;
+        let mut cutoff_time_0: time_t = time(::core::ptr::null_mut::<time_t>()) - max_age as time_t;
         _log_message_ctx(
             log_level_t::LOG_LEVEL_DEBUG,
             LOG_COMPONENT,
@@ -1031,7 +1037,7 @@ pub unsafe extern "C" fn get_detections_from_db_time_range(
             b"Getting detections for stream %s since %lld (max age %llu seconds)\0".as_ptr()
                 as *const ::core::ffi::c_char,
             stream_name,
-            cutoff_time as ::core::ffi::c_longlong,
+            cutoff_time_0 as ::core::ffi::c_longlong,
             max_age as ::core::ffi::c_ulonglong,
         );
         snprintf(
@@ -1065,7 +1071,11 @@ pub unsafe extern "C" fn get_detections_from_db_time_range(
             -1 as ::core::ffi::c_int,
             SQLITE_STATIC,
         );
-        sqlite3_bind_int64(stmt, 2 as ::core::ffi::c_int, cutoff_time as sqlite3_int64);
+        sqlite3_bind_int64(
+            stmt,
+            2 as ::core::ffi::c_int,
+            cutoff_time_0 as sqlite3_int64,
+        );
         sqlite3_bind_text(
             stmt,
             3 as ::core::ffi::c_int,
@@ -1073,7 +1083,11 @@ pub unsafe extern "C" fn get_detections_from_db_time_range(
             -1 as ::core::ffi::c_int,
             SQLITE_STATIC,
         );
-        sqlite3_bind_int64(stmt, 4 as ::core::ffi::c_int, cutoff_time as sqlite3_int64);
+        sqlite3_bind_int64(
+            stmt,
+            4 as ::core::ffi::c_int,
+            cutoff_time_0 as sqlite3_int64,
+        );
         sqlite3_bind_int(stmt, 5 as ::core::ffi::c_int, MAX_DETECTIONS);
     } else {
         _log_message_ctx(
@@ -1232,7 +1246,19 @@ unsafe extern "C" fn read_detection_rows(
     let mut rc: ::core::ffi::c_int = 0;
     let mut stmt: *mut sqlite3_stmt = ::core::ptr::null_mut::<sqlite3_stmt>();
     let mut sql: [::core::ffi::c_char; 2048] = [0; 2048];
-    if start_time > 0 as time_t && end_time > 0 as time_t {
+    let mut effective_start_time: time_t = start_time;
+    if max_age > 0 as uint64_t {
+        let mut now: time_t = time(::core::ptr::null_mut::<time_t>());
+        let mut age_lower_bound: time_t = now - max_age as time_t;
+        if effective_start_time > 0 as time_t {
+            if age_lower_bound > effective_start_time {
+                effective_start_time = age_lower_bound;
+            }
+        } else {
+            effective_start_time = age_lower_bound;
+        }
+    }
+    if effective_start_time > 0 as time_t && end_time > 0 as time_t {
         snprintf(
             &raw mut sql as *mut ::core::ffi::c_char,
             ::core::mem::size_of::<[::core::ffi::c_char; 2048]>(),
@@ -1263,7 +1289,11 @@ unsafe extern "C" fn read_detection_rows(
             -1 as ::core::ffi::c_int,
             SQLITE_STATIC,
         );
-        sqlite3_bind_int64(stmt, 2 as ::core::ffi::c_int, start_time as sqlite3_int64);
+        sqlite3_bind_int64(
+            stmt,
+            2 as ::core::ffi::c_int,
+            effective_start_time as sqlite3_int64,
+        );
         sqlite3_bind_int64(stmt, 3 as ::core::ffi::c_int, end_time as sqlite3_int64);
         sqlite3_bind_text(
             stmt,
@@ -1273,9 +1303,13 @@ unsafe extern "C" fn read_detection_rows(
             SQLITE_STATIC,
         );
         sqlite3_bind_int64(stmt, 5 as ::core::ffi::c_int, end_time as sqlite3_int64);
-        sqlite3_bind_int64(stmt, 6 as ::core::ffi::c_int, start_time as sqlite3_int64);
+        sqlite3_bind_int64(
+            stmt,
+            6 as ::core::ffi::c_int,
+            effective_start_time as sqlite3_int64,
+        );
         sqlite3_bind_int(stmt, 7 as ::core::ffi::c_int, MAX_DETECTIONS);
-    } else if start_time > 0 as time_t {
+    } else if effective_start_time > 0 as time_t {
         snprintf(
             &raw mut sql as *mut ::core::ffi::c_char,
             ::core::mem::size_of::<[::core::ffi::c_char; 2048]>(),
@@ -1306,7 +1340,11 @@ unsafe extern "C" fn read_detection_rows(
             -1 as ::core::ffi::c_int,
             SQLITE_STATIC,
         );
-        sqlite3_bind_int64(stmt, 2 as ::core::ffi::c_int, start_time as sqlite3_int64);
+        sqlite3_bind_int64(
+            stmt,
+            2 as ::core::ffi::c_int,
+            effective_start_time as sqlite3_int64,
+        );
         sqlite3_bind_text(
             stmt,
             3 as ::core::ffi::c_int,
@@ -1314,7 +1352,11 @@ unsafe extern "C" fn read_detection_rows(
             -1 as ::core::ffi::c_int,
             SQLITE_STATIC,
         );
-        sqlite3_bind_int64(stmt, 4 as ::core::ffi::c_int, start_time as sqlite3_int64);
+        sqlite3_bind_int64(
+            stmt,
+            4 as ::core::ffi::c_int,
+            effective_start_time as sqlite3_int64,
+        );
         sqlite3_bind_int(stmt, 5 as ::core::ffi::c_int, MAX_DETECTIONS);
     } else if end_time > 0 as time_t {
         snprintf(
@@ -1527,9 +1569,16 @@ pub unsafe extern "C" fn get_detection_results_for_camera_readonly(
     }
     sqlite3_busy_timeout(connection, 1000 as ::core::ffi::c_int);
     let mut now: time_t = time(::core::ptr::null_mut::<time_t>());
-    let mut lower: time_t = start_time;
-    if start_time <= 0 as time_t && end_time <= 0 as time_t && max_age > 0 as uint64_t {
-        lower = now - max_age as time_t;
+    let mut lower: time_t = if start_time > 0 as time_t {
+        start_time
+    } else {
+        0 as time_t
+    };
+    if max_age > 0 as uint64_t {
+        let mut age_lower: time_t = now - max_age as time_t;
+        if lower <= 0 as time_t || lower < age_lower {
+            lower = age_lower;
+        }
     }
     let mut sql: [::core::ffi::c_char; 2048] = [0; 2048];
     let mut offset: ::core::ffi::c_int = snprintf(

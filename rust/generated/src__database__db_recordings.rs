@@ -5133,7 +5133,7 @@ pub unsafe extern "C" fn delete_old_recording_metadata(
     let mut statement: *mut sqlite3_stmt = ::core::ptr::null_mut::<sqlite3_stmt>();
     if sqlite3_prepare_v2(
         db,
-        b"SELECT r.id FROM recordings r LEFT JOIN storage_recording_policies p ON p.recording_id=r.id WHERE r.end_time<?1 AND r.is_complete=1 AND COALESCE(r.retention_override_days,-1)<>0 AND (COALESCE(p.minimum_retention_days,0)=0 OR r.start_time<strftime('%s','now')-p.minimum_retention_days*86400) AND ((r.retention_override_days>0 AND r.start_time<strftime('%s','now')-r.retention_override_days*86400) OR (COALESCE(r.retention_override_days,-1)<0 AND (p.recording_id IS NULL OR (p.maximum_retention_days>0 AND r.start_time<strftime('%s','now')-p.maximum_retention_days*86400)))) AND r.protected=0 AND r.deletion_pending=0 ORDER BY r.end_time LIMIT 256;\0"
+        b"SELECT r.id FROM recordings r LEFT JOIN storage_recording_policies p ON p.recording_id=r.id WHERE r.is_complete=1 AND COALESCE(r.retention_override_days,-1)<>0 AND (COALESCE(p.minimum_retention_days,0)=0 OR r.start_time<strftime('%s','now')-p.minimum_retention_days*86400) AND ((r.retention_override_days>0 AND r.start_time<strftime('%s','now')-r.retention_override_days*86400) OR (COALESCE(r.retention_override_days,-1)<0 AND ((p.recording_id IS NULL AND r.end_time<?1) OR (p.maximum_retention_days>0 AND r.start_time<strftime('%s','now')-p.maximum_retention_days*86400)))) AND r.protected=0 AND r.deletion_pending=0 ORDER BY r.end_time LIMIT 256;\0"
             .as_ptr() as *const ::core::ffi::c_char,
         -1 as ::core::ffi::c_int,
         &raw mut statement,
@@ -5867,7 +5867,7 @@ pub unsafe extern "C" fn get_orphaned_db_entries(
     }
     let mut total_count: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
     pthread_mutex_lock(db_mutex);
-    let mut count_sql: *const ::core::ffi::c_char = b"SELECT COUNT(*) FROM recordings WHERE is_complete = 1 AND protected = 0 AND deletion_pending=0 AND NOT EXISTS(SELECT 1 FROM storage_targets t WHERE t.uuid=recordings.storage_target_uuid AND t.target_type='s3') AND NOT EXISTS(SELECT 1 FROM storage_recording_copies c WHERE c.recording_id=recordings.id) AND NOT EXISTS(SELECT 1 FROM storage_migration_jobs j WHERE j.recording_id=recordings.id AND j.state<>'completed') ;\0"
+    let mut count_sql: *const ::core::ffi::c_char = b"SELECT COUNT(*) FROM recordings WHERE is_complete = 1 AND protected = 0 AND deletion_pending=0 AND NOT EXISTS(SELECT 1 FROM storage_targets t WHERE t.uuid=recordings.storage_target_uuid AND t.target_type='s3') AND (storage_target_uuid IS NULL OR EXISTS(SELECT 1 FROM storage_targets t WHERE t.uuid=recordings.storage_target_uuid AND t.is_default=1)) AND NOT EXISTS(SELECT 1 FROM storage_recording_copies c WHERE c.recording_id=recordings.id) AND NOT EXISTS(SELECT 1 FROM storage_migration_jobs j WHERE j.recording_id=recordings.id AND j.state<>'completed') ;\0"
         .as_ptr() as *const ::core::ffi::c_char;
     rc = sqlite3_prepare_v2(
         db,
@@ -5891,14 +5891,14 @@ pub unsafe extern "C" fn get_orphaned_db_entries(
         total_count = sqlite3_column_int(stmt, 0 as ::core::ffi::c_int);
     }
     sqlite3_finalize(stmt);
-    if !total_checked.is_null() {
-        *total_checked = total_count;
-    }
     if total_count == 0 as ::core::ffi::c_int {
+        if !total_checked.is_null() {
+            *total_checked = 0 as ::core::ffi::c_int;
+        }
         pthread_mutex_unlock(db_mutex);
         return 0 as ::core::ffi::c_int;
     }
-    let mut sql: *const ::core::ffi::c_char = b"SELECT id, stream_name, file_path, start_time, end_time, size_bytes, width, height, fps, codec, is_complete, trigger_type FROM recordings WHERE is_complete = 1 AND protected = 0 AND deletion_pending=0 AND NOT EXISTS(SELECT 1 FROM storage_targets t WHERE t.uuid=recordings.storage_target_uuid AND t.target_type='s3') AND NOT EXISTS(SELECT 1 FROM storage_recording_copies c WHERE c.recording_id=recordings.id) AND NOT EXISTS(SELECT 1 FROM storage_migration_jobs j WHERE j.recording_id=recordings.id AND j.state<>'completed') ORDER BY start_time ASC LIMIT ?;\0"
+    let mut sql: *const ::core::ffi::c_char = b"SELECT id, stream_name, file_path, start_time, end_time, size_bytes, width, height, fps, codec, is_complete, trigger_type FROM recordings WHERE is_complete = 1 AND protected = 0 AND deletion_pending=0 AND NOT EXISTS(SELECT 1 FROM storage_targets t WHERE t.uuid=recordings.storage_target_uuid AND t.target_type='s3') AND (storage_target_uuid IS NULL OR EXISTS(SELECT 1 FROM storage_targets t WHERE t.uuid=recordings.storage_target_uuid AND t.is_default=1)) AND NOT EXISTS(SELECT 1 FROM storage_recording_copies c WHERE c.recording_id=recordings.id) AND NOT EXISTS(SELECT 1 FROM storage_migration_jobs j WHERE j.recording_id=recordings.id AND j.state<>'completed') ORDER BY start_time ASC LIMIT ?;\0"
         .as_ptr() as *const ::core::ffi::c_char;
     rc = sqlite3_prepare_v2(
         db,
@@ -6006,6 +6006,9 @@ pub unsafe extern "C" fn get_orphaned_db_entries(
     }
     sqlite3_finalize(stmt);
     pthread_mutex_unlock(db_mutex);
+    if !total_checked.is_null() {
+        *total_checked = candidates;
+    }
     let mut i: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
     while i < candidates {
         if (*recordings.offset(i as isize)).file_path[0usize] as ::core::ffi::c_int

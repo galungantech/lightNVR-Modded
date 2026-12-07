@@ -88,6 +88,7 @@ unsafe extern "C" {
     unsafe fn pthread_mutex_unlock(__mutex: *mut pthread_mutex_t) -> ::core::ffi::c_int;
     unsafe fn get_db_handle() -> *mut sqlite3;
     unsafe fn get_db_mutex() -> *mut pthread_mutex_t;
+    unsafe fn lightnvr_uuid_is_valid(value: *const ::core::ffi::c_char) -> bool;
     unsafe fn storage_migration_worker_wake();
     unsafe fn db_storage_migration_create_operation(
         recording_id: uint64_t,
@@ -112,7 +113,6 @@ unsafe extern "C" {
         uuid: *const ::core::ffi::c_char,
         job: *mut storage_migration_job_t,
     ) -> db_storage_migration_result_t;
-    unsafe fn lightnvr_uuid_is_valid(value: *const ::core::ffi::c_char) -> bool;
     unsafe fn safe_strcpy(
         dest: *mut ::core::ffi::c_char,
         src: *const ::core::ffi::c_char,
@@ -270,6 +270,20 @@ pub struct storage_migration_job_t {
     pub updated_at: int64_t,
     pub started_at: int64_t,
     pub completed_at: int64_t,
+    pub source_identity_known: bool,
+    pub source_dev: uint64_t,
+    pub source_ino: uint64_t,
+    pub source_ctime_sec: int64_t,
+    pub source_ctime_nsec: int64_t,
+    pub source_etag: [::core::ffi::c_char; 192],
+    pub destination_identity_known: bool,
+    pub destination_dev: uint64_t,
+    pub destination_ino: uint64_t,
+    pub destination_ctime_sec: int64_t,
+    pub destination_ctime_nsec: int64_t,
+    pub staging_path: [::core::ffi::c_char; 512],
+    pub staging_dev: uint64_t,
+    pub staging_ino: uint64_t,
 }
 pub type cJSON_bool = ::core::ffi::c_int;
 #[derive(Copy, Clone)]
@@ -436,8 +450,8 @@ pub const SQLITE_ERROR: ::core::ffi::c_int = 1 as ::core::ffi::c_int;
 pub const SQLITE_NOMEM: ::core::ffi::c_int = 7 as ::core::ffi::c_int;
 pub const SQLITE_ROW: ::core::ffi::c_int = 100 as ::core::ffi::c_int;
 pub const SQLITE_DONE: ::core::ffi::c_int = 101 as ::core::ffi::c_int;
-pub const STORAGE_MIGRATION_MAX_VISIBLE: ::core::ffi::c_int = 256 as ::core::ffi::c_int;
 pub const LIGHTNVR_UUID_STRING_SIZE: ::core::ffi::c_int = 37 as ::core::ffi::c_int;
+pub const STORAGE_MIGRATION_MAX_VISIBLE: ::core::ffi::c_int = 256 as ::core::ffi::c_int;
 pub const NULL: *mut ::core::ffi::c_void = ::core::ptr::null_mut::<::core::ffi::c_void>();
 pub const r#true: ::core::ffi::c_int = 1 as ::core::ffi::c_int;
 pub const r#false: ::core::ffi::c_int = 0 as ::core::ffi::c_int;
@@ -961,6 +975,20 @@ pub unsafe extern "C" fn handle_post_storage_migration(
         updated_at: 0,
         started_at: 0,
         completed_at: 0,
+        source_identity_known: false,
+        source_dev: 0,
+        source_ino: 0,
+        source_ctime_sec: 0,
+        source_ctime_nsec: 0,
+        source_etag: [0; 192],
+        destination_identity_known: false,
+        destination_dev: 0,
+        destination_ino: 0,
+        destination_ctime_sec: 0,
+        destination_ctime_nsec: 0,
+        staging_path: [0; 512],
+        staging_dev: 0,
+        staging_ino: 0,
     };
     let mut result: db_storage_migration_result_t = db_storage_migration_create_operation(
         recording_id,
@@ -1076,6 +1104,20 @@ pub unsafe extern "C" fn handle_get_storage_migration(
         updated_at: 0,
         started_at: 0,
         completed_at: 0,
+        source_identity_known: false,
+        source_dev: 0,
+        source_ino: 0,
+        source_ctime_sec: 0,
+        source_ctime_nsec: 0,
+        source_etag: [0; 192],
+        destination_identity_known: false,
+        destination_dev: 0,
+        destination_ino: 0,
+        destination_ctime_sec: 0,
+        destination_ctime_nsec: 0,
+        staging_path: [0; 512],
+        staging_dev: 0,
+        staging_ino: 0,
     };
     let mut result: db_storage_migration_result_t =
         db_storage_migration_get(&raw mut uuid as *mut ::core::ffi::c_char, &raw mut job);
@@ -1142,6 +1184,20 @@ unsafe extern "C" fn handle_job_action(
         updated_at: 0,
         started_at: 0,
         completed_at: 0,
+        source_identity_known: false,
+        source_dev: 0,
+        source_ino: 0,
+        source_ctime_sec: 0,
+        source_ctime_nsec: 0,
+        source_etag: [0; 192],
+        destination_identity_known: false,
+        destination_dev: 0,
+        destination_ino: 0,
+        destination_ctime_sec: 0,
+        destination_ctime_nsec: 0,
+        staging_path: [0; 512],
+        staging_dev: 0,
+        staging_ino: 0,
     };
     let mut result: db_storage_migration_result_t =
         db_storage_migration_result_t(if retry as ::core::ffi::c_int != 0 {

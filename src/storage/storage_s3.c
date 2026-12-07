@@ -5,7 +5,7 @@
  * This file is part of LightNVR <https://github.com/opensensor/lightNVR>.
  */
 
-#define _POSIX_C_SOURCE 200809L
+#define _GNU_SOURCE
 
 #include "storage/storage_s3.h"
 
@@ -21,6 +21,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/syscall.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -28,6 +29,7 @@
 #include "utils/safe_path.h"
 #include "ezxml.h"
 #include "database/db_core.h"
+#include "core/logger.h"
 #include <strings.h>
 #include "utils/uuid.h"
 
@@ -53,6 +55,8 @@ typedef struct {
     const storage_transfer_control_t *control;
     long status;
     char etag[192];
+    char if_match[192];
+    bool if_none_match;
     char range[64];
     char content_range[128];
     unsigned char *data;
@@ -68,6 +72,13 @@ static void wipe(void *pointer, size_t length) {
     while (length--) *bytes++ = 0;
 }
 
+static bool valid_sha256_hex(const char *checksum) {
+    if (!checksum || strlen(checksum) != 64) return false;
+    for (size_t i = 0; i < 64; ++i)
+        if (!isxdigit((unsigned char)checksum[i])) return false;
+    return true;
+}
+
 static bool safe_identifier(const char *value, size_t maximum, bool dots) {
     size_t length = value ? strnlen(value, maximum) : 0;
     if (!length || length >= maximum) return false;
@@ -76,6 +87,13 @@ static bool safe_identifier(const char *value, size_t maximum, bool dots) {
         if (!(isalnum(c) || c == '-' || c == '_' || (dots && c == '.'))) return false;
     }
     return true;
+}
+
+static bool safe_bucket_identifier(const char *value, size_t maximum) {
+    size_t length = value ? strnlen(value, maximum) : 0;
+    if ((length == 1 && value[0] == '.') ||
+        (length == 2 && value[0] == '.' && value[1] == '.')) return false;
+    return safe_identifier(value, maximum, true);
 }
 
 static bool safe_key(const char *key, bool empty) {
@@ -95,7 +113,7 @@ static bool safe_key(const char *key, bool empty) {
 
 bool storage_s3_validate(const storage_target_t *target, char *error, size_t length) {
     const char *message = NULL;
-    if (!target || !safe_identifier(target->bucket, sizeof(target->bucket), true) ||
+    if (!target || !safe_bucket_identifier(target->bucket, sizeof(target->bucket)) ||
         !safe_identifier(target->region, sizeof(target->region), false) ||
         !safe_identifier(target->credential_ref, sizeof(target->credential_ref), false)) {
         message = "S3 bucket, region and credential reference are required identifiers";
@@ -315,16 +333,22 @@ static int request(const storage_target_t *target, const char *key, const char *
         }
         *write = 0;
     }
-    char url[4 * MAX_PATH_LENGTH + 512];
     char endpoint[MAX_PATH_LENGTH];
     safe_strcpy(endpoint, target->endpoint, sizeof(endpoint), 0);
     size_t endpoint_length = strlen(endpoint);
     while (endpoint_length && endpoint[endpoint_length - 1] == '/') endpoint[--endpoint_length] = 0;
-    int length = snprintf(url, sizeof(url), "%s/%s%s%s%s%s", endpoint, target->bucket,
-                         key ? "/" : "", encoded ? encoded : "", query ? "?" : "", query ? query : "");
-    if (!curl || !encoded || length < 0 || (size_t)length >= sizeof(url)) {
+    size_t encoded_length = encoded ? strlen(encoded) : 0;
+    size_t query_length = query ? strlen(query) : 0;
+    size_t url_needed = strlen(endpoint) + 1 + strlen(target->bucket) +
+                       (key ? 1 : 0) + encoded_length +
+                       (query ? 1 : 0) + query_length + 1;
+    char *url = malloc(url_needed);
+    int length = url ? snprintf(url, url_needed, "%s/%s%s%s%s%s", endpoint, target->bucket,
+                                key ? "/" : "", encoded ? encoded : "", query ? "?" : "", query ? query : "") : -1;
+    if (!curl || !encoded || !url || length < 0 || (size_t)length >= url_needed) {
         if (curl) curl_easy_cleanup(curl);
         curl_free(encoded);
+        free(url);
         wipe(&credentials, sizeof(credentials));
         error_set(error, "Cannot construct archive request");
         return STORAGE_S3_ERROR;
@@ -332,14 +356,80 @@ static int request(const storage_target_t *target, const char *key, const char *
     char signature[128], hash_header[120], token_header[4200];
     snprintf(signature, sizeof(signature), "aws:amz:%s:s3", target->region);
     struct curl_slist *headers = NULL;
-    headers = curl_slist_append(headers, "Expect:");
+    struct curl_slist *next = curl_slist_append(headers, "Expect:");
+    if (!next) {
+        curl_easy_cleanup(curl);
+        curl_free(encoded);
+        free(url);
+        wipe(&credentials, sizeof(credentials));
+        error_set(error, "Cannot construct archive request");
+        return STORAGE_S3_ERROR;
+    }
+    headers = next;
+    if (*io->if_match) {
+        char condition[sizeof(io->if_match) + sizeof("If-Match: ")];
+        snprintf(condition, sizeof(condition), "If-Match: %s", io->if_match);
+        next = curl_slist_append(headers, condition);
+        if (!next) {
+            curl_slist_free_all(headers);
+            curl_easy_cleanup(curl);
+            curl_free(encoded);
+            free(url);
+            wipe(&credentials, sizeof(credentials));
+            error_set(error, "Cannot construct archive request");
+            return STORAGE_S3_ERROR;
+        }
+        headers = next;
+    }
+    if (io->if_none_match) {
+        next = curl_slist_append(headers, "If-None-Match: *");
+        if (!next) {
+            curl_slist_free_all(headers);
+            curl_easy_cleanup(curl);
+            curl_free(encoded);
+            free(url);
+            wipe(&credentials, sizeof(credentials));
+            error_set(error, "Cannot construct archive request");
+            return STORAGE_S3_ERROR;
+        }
+        headers = next;
+    }
     if (checksum && *checksum) {
+        if (!valid_sha256_hex(checksum)) {
+            curl_slist_free_all(headers);
+            curl_easy_cleanup(curl);
+            curl_free(encoded);
+            free(url);
+            wipe(&credentials, sizeof(credentials));
+            error_set(error, "Invalid checksum format");
+            return STORAGE_S3_ERROR;
+        }
         snprintf(hash_header, sizeof(hash_header), "x-amz-content-sha256: %s", checksum);
-        headers = curl_slist_append(headers, hash_header);
+        next = curl_slist_append(headers, hash_header);
+        if (!next) {
+            curl_slist_free_all(headers);
+            curl_easy_cleanup(curl);
+            curl_free(encoded);
+            free(url);
+            wipe(&credentials, sizeof(credentials));
+            error_set(error, "Cannot construct archive request");
+            return STORAGE_S3_ERROR;
+        }
+        headers = next;
     }
     if (*credentials.token) {
         snprintf(token_header, sizeof(token_header), "x-amz-security-token: %s", credentials.token);
-        headers = curl_slist_append(headers, token_header);
+        next = curl_slist_append(headers, token_header);
+        if (!next) {
+            curl_slist_free_all(headers);
+            curl_easy_cleanup(curl);
+            curl_free(encoded);
+            free(url);
+            wipe(&credentials, sizeof(credentials));
+            error_set(error, "Cannot construct archive request");
+            return STORAGE_S3_ERROR;
+        }
+        headers = next;
     }
     curl_easy_setopt(curl, CURLOPT_URL, url);
     if (!io->anonymous) {
@@ -365,10 +455,16 @@ static int request(const storage_target_t *target, const char *key, const char *
             expected_bytes = io->limit;
         }
 
-        if (bw > 0 && bw < (uint64_t)low_speed_limit) {
-            low_speed_limit = (long)bw;
-            if (low_speed_limit < 1L) {
-                low_speed_limit = 1L;
+        if (bw > 0 && bw <= (uint64_t)low_speed_limit) {
+            /* Keep low-speed threshold below the configured bandwidth cap.
+             * Using the cap itself can cause false low-speed timeouts on
+             * healthy throttled transfers due to normal jitter/overhead.
+             */
+            uint64_t safe_threshold = (bw * 3U) / 4U; /* 75% of cap */
+            if (safe_threshold < 1U) {
+                low_speed_limit = 0L; /* disable low-speed check for tiny caps */
+            } else {
+                low_speed_limit = (long)safe_threshold;
             }
         }
 
@@ -416,6 +512,7 @@ static int request(const storage_target_t *target, const char *key, const char *
     curl_easy_cleanup(curl);
     curl_slist_free_all(headers);
     curl_free(encoded);
+    free(url);
     wipe(&credentials, sizeof(credentials));
     wipe(token_header, sizeof(token_header));
     if (code == CURLE_ABORTED_BY_CALLBACK) {
@@ -441,7 +538,8 @@ static int request(const storage_target_t *target, const char *key, const char *
 
 int storage_s3_read_range(const storage_target_t *target, const char *key,
                           uint64_t offset, size_t length, uint64_t total_size,
-                          void *buffer, const storage_transfer_control_t *control,
+                          const char *expected_etag, void *buffer,
+                          const storage_transfer_control_t *control,
                           char error[STORAGE_TARGET_ERROR_MAX]) {
     if (!length) {
         error_set(error, "Requested range length must be greater than zero");
@@ -460,9 +558,24 @@ int storage_s3_read_range(const storage_target_t *target, const char *key,
         return -1;
     }
     s3_io_t io = {.data = buffer, .limit = length, .control = control};
+    if (expected_etag && expected_etag[0]) {
+        if (strchr(expected_etag, '\r') || strchr(expected_etag, '\n')) {
+            error_set(error, "Expected ETag contains an unsafe character");
+            return STORAGE_S3_ERROR;
+        }
+        int n = snprintf(io.if_match, sizeof(io.if_match), "%s", expected_etag);
+        if (n < 0 || (size_t)n >= sizeof(io.if_match)) {
+            error_set(error, "Expected ETag is too long");
+            return -1;
+        }
+    }
     snprintf(io.range, sizeof(io.range), "%llu-%llu", (unsigned long long)offset,
              (unsigned long long)(offset + length - 1));
     int result = request(target, key, NULL, "GET", NULL, 0, NULL, &io, NULL, error);
+    if (result == STORAGE_S3_CONFLICT && io.status == 412) {
+        error_set(error, "Archive source changed while reading range");
+        return STORAGE_S3_CONFLICT;
+    }
     char expected[128];
     snprintf(expected, sizeof(expected), "bytes %llu-%llu/%llu", (unsigned long long)offset,
              (unsigned long long)(offset + length - 1), (unsigned long long)total_size);
@@ -477,6 +590,19 @@ int storage_s3_stat(const storage_target_t *target, const char *key, uint64_t *s
                     char error[STORAGE_TARGET_ERROR_MAX]) {
     s3_io_t io = {.limit = S3_REPLY_LIMIT};
     return request(target, key, NULL, "HEAD", NULL, 0, NULL, &io, size, error);
+}
+
+int storage_s3_stat_etag(const storage_target_t *target, const char *key,
+                         uint64_t *size, char etag[192],
+                         char error[STORAGE_TARGET_ERROR_MAX]) {
+    s3_io_t io = {.limit = S3_REPLY_LIMIT};
+    int result = request(target, key, NULL, "HEAD", NULL, 0, NULL, &io, size, error);
+    if (result == STORAGE_S3_OK && !io.etag[0]) {
+        error_set(error, "Archive source has no ETag validator");
+        return STORAGE_S3_ERROR;
+    }
+    if (result == STORAGE_S3_OK) safe_strcpy(etag, io.etag, 192, 0);
+    return result;
 }
 
 #define S3_PART_BYTES (8ULL * 1024ULL * 1024ULL)
@@ -559,13 +685,18 @@ static ezxml_t response_xml(char *body, const char *name) {
     return root;
 }
 
-static int file_section_hash(FILE *file, uint64_t offset, uint64_t bytes, char hash[65]) {
+static int file_section_hash(FILE *file, uint64_t offset, uint64_t bytes,
+                             const storage_transfer_control_t *control, char hash[65]) {
     if (fseeko(file, (off_t)offset, SEEK_SET)) return -1;
     mbedtls_sha256_context context;
     mbedtls_sha256_init(&context);
     int rc = mbedtls_sha256_starts(&context, 0);
     unsigned char buffer[32768], digest[32];
     while (!rc && bytes) {
+        if (control && control->cancelled && control->cancelled(control->context)) {
+            rc = STORAGE_S3_CANCELLED;
+            break;
+        }
         size_t count = bytes > sizeof(buffer) ? sizeof(buffer) : (size_t)bytes;
         if (fread(buffer, 1, count, file) != count) { rc = -1; break; }
         rc = mbedtls_sha256_update(&context, buffer, count);
@@ -574,7 +705,8 @@ static int file_section_hash(FILE *file, uint64_t offset, uint64_t bytes, char h
     if (!rc) rc = mbedtls_sha256_finish(&context, digest);
     mbedtls_sha256_free(&context);
     if (!rc) for (int i = 0; i < 32; i++) snprintf(hash + i*2, 3, "%02x", digest[i]);
-    return rc || fseeko(file, (off_t)offset, SEEK_SET) ? -1 : 0;
+    if (fseeko(file, (off_t)offset, SEEK_SET)) return -1;
+    return rc == STORAGE_S3_CANCELLED ? STORAGE_S3_CANCELLED : (rc ? -1 : 0);
 }
 
 static const char *xml_local_name(ezxml_t node);
@@ -590,9 +722,18 @@ static ezxml_t ezxml_child_local(ezxml_t node, const char *local) {
 
 static int multipart_upload(const storage_target_t *target, const char *key, FILE *file,
                             uint64_t bytes, const char *checksum,
-                            const storage_transfer_control_t *control, char error[256]) {
+                            const storage_transfer_control_t *control, bool if_absent,
+                            char error[256]) {
     char id[1024] = {0};
     cJSON *checkpoint = NULL;
+    if (!checksum || !*checksum) {
+        snprintf(error, 256, "multipart upload requires checksum");
+        return -1;
+    }
+    if (!valid_sha256_hex(checksum)) {
+        snprintf(error, 256, "invalid checksum format");
+        return -1;
+    }
     if (upload_checkpoint(control->job_uuid, id, &checkpoint, false)) return -1;
     cJSON *parts = cJSON_GetObjectItemCaseSensitive(checkpoint, "parts");
     const cJSON *hash = cJSON_GetObjectItemCaseSensitive(checkpoint, "checksum");
@@ -642,7 +783,13 @@ static int multipart_upload(const storage_target_t *target, const char *key, FIL
         uint64_t length = bytes - offset < chunk ? bytes - offset : chunk;
         char hash_hex[65];
         char *query = upload_query(id, completed + 1, false);
-        if (!query || file_section_hash(file, offset, length, hash_hex)) { free(query); result = -1; break; }
+        int hash_result = query ? file_section_hash(file, offset, length, control, hash_hex) : -1;
+        if (hash_result) {
+            free(query);
+            result = hash_result;
+            if (result == STORAGE_S3_CANCELLED) error_set(error, "Archive operation cancelled");
+            break;
+        }
         s3_io_t io = {.limit = S3_REPLY_LIMIT, .control = control};
         result = request(target, key, query, "PUT", file, length, hash_hex, &io, NULL, error);
         free(query);
@@ -680,22 +827,35 @@ static int multipart_upload(const storage_target_t *target, const char *key, FIL
             char hash_hex[65];
             char *query = upload_query(id, 0, false);
             memset(body, 0, S3_REPLY_LIMIT);
-            s3_io_t io = {.body = body, .limit = S3_REPLY_LIMIT-1, .control = control};
-            if (!result && query && length > 0 && !file_section_hash(manifest, 0, (uint64_t)length, hash_hex))
-                result = request(target, key, query, "POST", manifest, (uint64_t)length, hash_hex, &io, NULL, error);
-            else result = -1;
+            s3_io_t io = {.body = body, .limit = S3_REPLY_LIMIT-1, .control = control,
+                          .if_none_match = if_absent};
+            int hash_result = (!result && query && length > 0) ?
+                file_section_hash(manifest, 0, (uint64_t)length, control, hash_hex) : -1;
+            if (!result && hash_result == 0)
+                result = request(target, key, query, "POST", manifest, (uint64_t)length,
+                                 hash_hex, &io, NULL, error);
+            else if (!result) {
+                result = hash_result;
+                if (result == STORAGE_S3_CANCELLED) error_set(error, "Archive operation cancelled");
+            }
             // Completion may lose the upload, including an Error inside HTTP 200.
             bool missing_upload = result == STORAGE_S3_MISSING;
+            bool conditional_conflict = io.status == 409;
             char *failure_body = strdup(body);
             ezxml_t failure = failure_body ? response_xml(failure_body, "Error") : NULL;
             if (failure) {
-                if (!strcmp(ezxml_txt(ezxml_child_local(failure, "Code")), "NoSuchUpload")) missing_upload = true;
+                const char *code = ezxml_txt(ezxml_child_local(failure, "Code"));
+                if (!strcmp(code, "NoSuchUpload")) missing_upload = true;
+                if (!strcmp(code, "ConditionalRequestConflict")) conditional_conflict = true;
                 ezxml_free(failure);
             }
             free(failure_body);
             ezxml_t root = result == 0 ? response_xml(body, "CompleteMultipartUploadResult") : NULL;
             if (result == 0 && !root) result = -1;
-            if (missing_upload) {
+            if (conditional_conflict && !missing_upload &&
+                storage_s3_abort_upload(target, key, id, error) != STORAGE_S3_OK) {
+                result = STORAGE_S3_ERROR; // Keep the checkpoint for a later abort retry.
+            } else if (missing_upload || conditional_conflict) {
                 id[0] = 0;
                 cJSON_DeleteItemFromObjectCaseSensitive(checkpoint, "parts");
                 cJSON_AddArrayToObject(checkpoint, "parts");
@@ -717,9 +877,9 @@ static int multipart_upload(const storage_target_t *target, const char *key, FIL
     return result;
 }
 
-int storage_s3_upload(const storage_target_t *target, const char *key, const char *path,
-                      const char *checksum, const storage_transfer_control_t *control,
-                      char error[STORAGE_TARGET_ERROR_MAX]) {
+static int upload_object(const storage_target_t *target, const char *key, const char *path,
+                         const char *checksum, const storage_transfer_control_t *control,
+                         bool if_absent, char error[STORAGE_TARGET_ERROR_MAX]) {
     int descriptor = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK);
     struct stat status;
     if (descriptor < 0 || fstat(descriptor, &status) || !S_ISREG(status.st_mode) || status.st_size < 0) {
@@ -735,12 +895,27 @@ int storage_s3_upload(const storage_target_t *target, const char *key, const cha
         error_set(error, "Archive is larger than 5 GiB; a job UUID is required for multipart upload");
         return STORAGE_S3_ERROR;
     }
-    s3_io_t io = {.limit = S3_REPLY_LIMIT, .control = control};
+    s3_io_t io = {.limit = S3_REPLY_LIMIT, .control = control,
+                  .if_none_match = if_absent};
     int result = can_multipart && (uint64_t)status.st_size >= S3_PART_BYTES
-        ? multipart_upload(target, key, file, (uint64_t)status.st_size, checksum, control, error)
+        ? multipart_upload(target, key, file, (uint64_t)status.st_size, checksum,
+                           control, if_absent, error)
         : request(target, key, NULL, "PUT", file, (uint64_t)status.st_size, checksum, &io, NULL, error);
     fclose(file);
     return result;
+}
+
+int storage_s3_upload(const storage_target_t *target, const char *key, const char *path,
+                      const char *checksum, const storage_transfer_control_t *control,
+                      char error[STORAGE_TARGET_ERROR_MAX]) {
+    return upload_object(target, key, path, checksum, control, false, error);
+}
+
+int storage_s3_upload_if_absent(const storage_target_t *target, const char *key,
+                                const char *path, const char *checksum,
+                                const storage_transfer_control_t *control,
+                                char error[STORAGE_TARGET_ERROR_MAX]) {
+    return upload_object(target, key, path, checksum, control, true, error);
 }
 
 static int receive_object(const storage_target_t *target, const char *key, FILE *file,
@@ -758,7 +933,7 @@ static int receive_object(const storage_target_t *target, const char *key, FILE 
     mbedtls_sha256_free(&digest);
     if (result == 0) {
         for (int i = 0; i < 32; i++) snprintf(hex + i * 2, 3, "%02x", hash[i]);
-        if (io.bytes != expected_size || (checksum && *checksum && strcmp(hex, checksum))) {
+        if (io.bytes != expected_size || (checksum && *checksum && strcasecmp(hex, checksum))) {
             error_set(error, "Archive content length or SHA-256 verification failed");
             result = STORAGE_S3_CONFLICT;
         }
@@ -772,19 +947,186 @@ int storage_s3_verify(const storage_target_t *target, const char *key, uint64_t 
     return receive_object(target, key, NULL, size, checksum, control, error);
 }
 
+/* Move a failed download into a private directory before removing it. A
+ * replacement at the public pathname is restored or retained, never unlinked. */
+static int remove_failed_download(const char *path, int identity_fd,
+                                  const struct stat *created) {
+#if defined(__linux__) && defined(SYS_renameat2)
+    const char *slash = strrchr(path, '/');
+    const char *leaf = slash ? slash + 1 : path;
+    char parent_path[MAX_PATH_LENGTH];
+    size_t parent_len = slash ? (size_t)(slash - path) : 0;
+    if (!*leaf || parent_len >= sizeof(parent_path)) return -1;
+    if (!slash) strcpy(parent_path, ".");
+    else if (!parent_len) strcpy(parent_path, "/");
+    else { memcpy(parent_path, path, parent_len); parent_path[parent_len] = '\0'; }
+    int parent = open(parent_path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (parent < 0) return -1;
+    struct stat current, held;
+    if (fstatat(parent, leaf, &current, AT_SYMLINK_NOFOLLOW) != 0) {
+        int missing = errno == ENOENT;
+        close(parent);
+        return missing ? 0 : -1;
+    }
+    char nonce[LIGHTNVR_UUID_STRING_SIZE], private_name[80];
+    if (lightnvr_uuid_generate_v4(nonce) != 0 ||
+        snprintf(private_name, sizeof(private_name), ".s3-download-cleanup-%s", nonce) >= (int)sizeof(private_name) ||
+        mkdirat(parent, private_name, 0700) != 0) { close(parent); return -1; }
+    struct stat private_identity;
+    int private_fd = openat(parent, private_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (private_fd < 0 || fstat(private_fd, &private_identity) != 0 ||
+        !S_ISDIR(private_identity.st_mode) || private_identity.st_uid != geteuid() ||
+        (private_identity.st_mode & 0777) != 0700 ||
+        fstatat(parent, private_name, &current, AT_SYMLINK_NOFOLLOW) != 0 ||
+        current.st_dev != private_identity.st_dev || current.st_ino != private_identity.st_ino) {
+        if (private_fd >= 0) close(private_fd);
+        close(parent);
+        return -1;
+    }
+    int result = -1;
+    bool moved = false;
+    if (syscall(SYS_renameat2, parent, leaf, private_fd, "owned", 1U) == 0) {
+        moved = true;
+        if (fstat(identity_fd, &held) == 0 &&
+            fstatat(private_fd, "owned", &current, AT_SYMLINK_NOFOLLOW) == 0 &&
+            S_ISREG(current.st_mode) &&
+            held.st_dev == created->st_dev && held.st_ino == created->st_ino &&
+            current.st_dev == created->st_dev && current.st_ino == created->st_ino &&
+            unlinkat(private_fd, "owned", 0) == 0) {
+            moved = false;
+            result = fsync(private_fd) == 0 && fsync(parent) == 0 ? 0 : -1;
+        }
+    } else if (errno == ENOENT) result = 0;
+    if (moved && syscall(SYS_renameat2, private_fd, "owned", parent, leaf, 1U) == 0)
+        moved = false;
+    if (!moved && fstatat(parent, private_name, &current, AT_SYMLINK_NOFOLLOW) == 0 &&
+        current.st_dev == private_identity.st_dev && current.st_ino == private_identity.st_ino)
+        unlinkat(parent, private_name, AT_REMOVEDIR);
+    if (moved) log_warn("Archive staging entry retained in private cleanup directory: %s/%s",
+                        parent_path, private_name);
+    close(private_fd);
+    close(parent);
+    return result;
+#else
+    (void)path; (void)identity_fd; (void)created;
+    return -1;
+#endif
+}
+
+int storage_s3_download_with_fd(const storage_target_t *target, const char *key, const char *path,
+                                uint64_t expected_size, const char *expected_checksum,
+                                const storage_transfer_control_t *control,
+                                storage_s3_staging_created_fn on_created, void *created_context,
+                                int *owned_fd,
+                                char error[STORAGE_TARGET_ERROR_MAX]) {
+    if (owned_fd) *owned_fd = -1;
+    int descriptor = open(path, O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (descriptor < 0) { error_set(error, "Cannot create archive staging file"); return STORAGE_S3_ERROR; }
+    struct stat created_st;
+    if (fstat(descriptor, &created_st) != 0) {
+        int saved_errno = errno;
+        close(descriptor);
+        /* Without descriptor identity, pathname cleanup could delete a
+         * replacement placed by another writer. Retain the staging entry. */
+        snprintf(error, STORAGE_TARGET_ERROR_MAX,
+                 "Cannot stat archive staging file (retained for inspection): %s",
+                 strerror(saved_errno));
+        return STORAGE_S3_ERROR;
+    }
+    int identity_fd = fcntl(descriptor, F_DUPFD_CLOEXEC, 0);
+    if (identity_fd < 0) {
+        int saved_errno = errno;
+        int cleanup_result = remove_failed_download(path, descriptor, &created_st);
+        close(descriptor);
+        if (cleanup_result != 0) {
+            snprintf(error, STORAGE_TARGET_ERROR_MAX,
+                     "Cannot duplicate archive staging descriptor: %s; staging file retained",
+                     strerror(saved_errno));
+        } else {
+            snprintf(error, STORAGE_TARGET_ERROR_MAX,
+                     "Cannot duplicate archive staging descriptor: %s",
+                     strerror(saved_errno));
+        }
+        return STORAGE_S3_ERROR;
+    }
+    if (on_created && on_created(identity_fd, created_context) != 0) {
+        int cleanup_result = remove_failed_download(path, identity_fd, &created_st);
+        close(descriptor);
+        close(identity_fd);
+        if (cleanup_result != 0)
+            error_set(error, "Cannot safely remove archive staging after ownership binding failed");
+        else if (!error[0])
+            error_set(error, "Cannot bind archive staging ownership");
+        return STORAGE_S3_ERROR;
+    }
+    FILE *file = fdopen(descriptor, "wb");
+    if (!file) {
+        int saved_errno = errno;
+        close(descriptor);
+        int cleanup_result = remove_failed_download(path, identity_fd, &created_st);
+        close(identity_fd);
+        if (cleanup_result != 0) {
+            snprintf(error, STORAGE_TARGET_ERROR_MAX,
+                     "Cannot open archive staging stream: %s; staging file retained",
+                     strerror(saved_errno));
+        } else {
+            snprintf(error, STORAGE_TARGET_ERROR_MAX,
+                     "Cannot open archive staging stream: %s",
+                     strerror(saved_errno));
+        }
+        return STORAGE_S3_ERROR;
+    }
+    int result = receive_object(target, key, file, expected_size, expected_checksum, control, error);
+    if (result == 0 && fflush(file) != 0) {
+        int saved_errno = errno;
+        result = STORAGE_S3_ERROR;
+        snprintf(error, STORAGE_TARGET_ERROR_MAX,
+                 "Failed to flush archive staging file: %s", strerror(saved_errno));
+    }
+    if (result == 0 && fsync(fileno(file)) != 0) {
+        int saved_errno = errno;
+        result = STORAGE_S3_ERROR;
+        snprintf(error, STORAGE_TARGET_ERROR_MAX,
+                 "Failed to synchronize archive staging file: %s", strerror(saved_errno));
+    }
+    if (fclose(file) != 0 && result == 0) {
+        int saved_errno = errno;
+        result = STORAGE_S3_ERROR;
+        snprintf(error, STORAGE_TARGET_ERROR_MAX,
+                 "Failed to close archive staging file: %s", strerror(saved_errno));
+    }
+    if (result == 0) {
+        struct stat downloaded_st, path_st;
+        if (fstat(identity_fd, &downloaded_st) != 0 ||
+            lstat(path, &path_st) != 0 ||
+            downloaded_st.st_dev != created_st.st_dev ||
+            downloaded_st.st_ino != created_st.st_ino ||
+            path_st.st_dev != created_st.st_dev ||
+            path_st.st_ino != created_st.st_ino ||
+            !S_ISREG(path_st.st_mode)) {
+            result = STORAGE_S3_ERROR;
+            error_set(error, "Archive staging file was replaced during transfer");
+        }
+    } else if (remove_failed_download(path, identity_fd, &created_st) != 0) {
+        if (error[0] != '\0') {
+            char combined_error[STORAGE_TARGET_ERROR_MAX];
+            snprintf(combined_error, sizeof(combined_error), "%s; additionally, archive staging file could not be safely removed", error);
+            error_set(error, combined_error);
+        } else {
+            error_set(error, "Archive staging file could not be safely removed");
+        }
+    }
+    if (result == 0 && owned_fd) *owned_fd = identity_fd;
+    else close(identity_fd);
+    return result;
+}
+
 int storage_s3_download(const storage_target_t *target, const char *key, const char *path,
                         uint64_t expected_size, const char *expected_checksum,
                         const storage_transfer_control_t *control,
                         char error[STORAGE_TARGET_ERROR_MAX]) {
-    int descriptor = open(path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
-    if (descriptor < 0) { error_set(error, "Cannot create archive staging file"); return STORAGE_S3_ERROR; }
-    FILE *file = fdopen(descriptor, "wb");
-    if (!file) { close(descriptor); unlink(path); return STORAGE_S3_ERROR; }
-    int result = receive_object(target, key, file, expected_size, expected_checksum, control, error);
-    if (result == 0 && (fflush(file) || fsync(fileno(file)))) result = STORAGE_S3_ERROR;
-    if (fclose(file) && result == 0) result = STORAGE_S3_ERROR;
-    if (result != 0) unlink(path);
-    return result;
+    return storage_s3_download_with_fd(target, key, path, expected_size,
+                                       expected_checksum, control, NULL, NULL, NULL, error);
 }
 
 int storage_s3_delete(const storage_target_t *target, const char *key,
@@ -797,6 +1139,19 @@ int storage_s3_delete(const storage_target_t *target, const char *key,
     if (result == STORAGE_S3_MISSING) return STORAGE_S3_OK;
     if (result == STORAGE_S3_OK) error_set(error, "Archive object still exists after deletion");
     return STORAGE_S3_ERROR;
+}
+
+int storage_s3_delete_if_match(const storage_target_t *target, const char *key,
+                               const char *etag, char error[STORAGE_TARGET_ERROR_MAX]) {
+    if (!etag || !*etag || strlen(etag) >= 192 || strchr(etag, '\r') || strchr(etag, '\n')) {
+        error_set(error, "Missing or unsafe archive source validator");
+        return STORAGE_S3_ERROR;
+    }
+    s3_io_t io = {.limit = S3_REPLY_LIMIT};
+    safe_strcpy(io.if_match, etag, sizeof(io.if_match), 0);
+    /* A missing key is already clean. A failed condition retains its replacement. */
+    int result = request(target, key, NULL, "DELETE", NULL, 0, NULL, &io, NULL, error);
+    return result == STORAGE_S3_MISSING ? STORAGE_S3_OK : result;
 }
 
 /* Configuration checks fail closed, including unknown fields and namespaces.
@@ -945,11 +1300,22 @@ int storage_s3_probe(storage_target_t *t, bool write_test) {
 int storage_s3_stat(const storage_target_t *t,const char *k,uint64_t *n,char e[256]) {
     (void)t;(void)k;(void)n;return unsupported(e);
 }
+int storage_s3_stat_etag(const storage_target_t *t,const char *k,uint64_t *n,char h[192],char e[256]) {
+    (void)t;(void)k;(void)n;(void)h;return unsupported(e);
+}
 int storage_s3_upload(const storage_target_t *t,const char *k,const char *p,const char *h,const storage_transfer_control_t *c,char e[256]) {
+    (void)t;(void)k;(void)p;(void)h;(void)c;return unsupported(e);
+}
+int storage_s3_upload_if_absent(const storage_target_t *t,const char *k,const char *p,const char *h,const storage_transfer_control_t *c,char e[256]) {
     (void)t;(void)k;(void)p;(void)h;(void)c;return unsupported(e);
 }
 int storage_s3_download(const storage_target_t *t,const char *k,const char *p,uint64_t n,const char *h,const storage_transfer_control_t *c,char e[256]) {
     (void)t;(void)k;(void)p;(void)n;(void)h;(void)c;return unsupported(e);
+}
+int storage_s3_download_with_fd(const storage_target_t *t,const char *k,const char *p,uint64_t n,const char *h,const storage_transfer_control_t *c,storage_s3_staging_created_fn cb,void *ctx,int *fd,char e[256]) {
+    (void)cb;(void)ctx;
+    if (fd) *fd = -1;
+    return storage_s3_download(t,k,p,n,h,c,e);
 }
 int storage_s3_verify(const storage_target_t *t,const char *k,uint64_t n,const char *h,const storage_transfer_control_t *c,char e[256]) {
     (void)t;(void)k;(void)n;(void)h;(void)c;return unsupported(e);
@@ -957,13 +1323,16 @@ int storage_s3_verify(const storage_target_t *t,const char *k,uint64_t n,const c
 int storage_s3_delete(const storage_target_t *t,const char *k,char e[256]) {
     (void)t;(void)k;return unsupported(e);
 }
+int storage_s3_delete_if_match(const storage_target_t *t,const char *k,const char *h,char e[256]) {
+    (void)t;(void)k;(void)h;return unsupported(e);
+}
 int storage_s3_abort_upload(const storage_target_t *t,const char *k,const char *id,char e[256]) {
     (void)t;(void)k;(void)id;return unsupported(e);
 }
 int storage_s3_upload_status(const storage_target_t *t,const char *k,const char *id,char e[256]) {
     (void)t;(void)k;(void)id;return unsupported(e);
 }
-int storage_s3_read_range(const storage_target_t *t,const char *k,uint64_t o,size_t n,uint64_t total,void *b,const storage_transfer_control_t *c,char e[256]) {
-    (void)t;(void)k;(void)o;(void)n;(void)total;(void)b;(void)c;return unsupported(e);
+int storage_s3_read_range(const storage_target_t *t,const char *k,uint64_t o,size_t n,uint64_t total,const char *etag,void *b,const storage_transfer_control_t *c,char e[256]) {
+    (void)t;(void)k;(void)o;(void)n;(void)total;(void)etag;(void)b;(void)c;return unsupported(e);
 }
 #endif

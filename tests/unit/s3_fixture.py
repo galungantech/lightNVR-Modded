@@ -2,6 +2,7 @@
 """Local S3 protocol fixture: validates SigV4 and injects deterministic failures."""
 import hashlib
 import hmac
+import json
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 from pathlib import Path
@@ -19,10 +20,21 @@ class S3Handler(BaseHTTPRequestHandler):
     objects = {}
     uploads = {}
     part_attempts = {}
+    multipart_metrics = {}
     failed_deletions = set()
     expired_completions = set()
     expired_parts = set()
     lock = threading.Lock()
+    part_ready = threading.Condition(lock)
+
+    @staticmethod
+    def _singlepart_etag(data):
+        return '"' + hashlib.md5(data).hexdigest() + '"'
+
+    @staticmethod
+    def _multipart_etag(parts):
+        digest = hashlib.md5(b''.join(hashlib.md5(part).digest() for part in parts)).hexdigest()
+        return f'"{digest}-{len(parts)}"'
 
     def log_message(self, *_):
         pass
@@ -75,7 +87,7 @@ class S3Handler(BaseHTTPRequestHandler):
             return False
         if len(set(signed_headers)) != len(signed_headers):
             return False
-        if 'host' not in signed_headers:
+        if 'host' not in signed_headers or 'x-amz-date' not in signed_headers:
             return False
         if any(header not in self.headers for header in signed_headers):
             return False
@@ -83,9 +95,17 @@ class S3Handler(BaseHTTPRequestHandler):
         if payload_hash != 'UNSIGNED-PAYLOAD' and payload_hash != hashlib.sha256(body).hexdigest():
             return False
         url = urlsplit(self.path)
+        raw_query_pairs = []
+        if url.query:
+            for item in url.query.split('&'):
+                if '=' in item:
+                    key, value = item.split('=', 1)
+                else:
+                    key, value = item, ''
+                raw_query_pairs.append((unquote(key), unquote(value)))
         encoded_query_pairs = [
             (quote(k, safe="~"), quote(v, safe="~"))
-            for k, v in parse_qsl(url.query, keep_blank_values=True)
+            for k, v in raw_query_pairs
         ]
         query = '&'.join(f'{k}={v}' for k, v in sorted(encoded_query_pairs))
         canonical_headers = ''.join(f'{key}:{" ".join(self.headers.get(key, "").split())}\n'
@@ -100,11 +120,27 @@ class S3Handler(BaseHTTPRequestHandler):
         return hmac.compare_digest(expected, match[4])
 
     def handle_request(self):
-        length = int(self.headers.get('Content-Length', '0'))
+        if self.command == 'GET' and self.path.startswith('/__fixture_stats?'):
+            bucket = dict(parse_qsl(urlsplit(self.path).query)).get('bucket', '')
+            with self.lock:
+                metrics = dict(self.multipart_metrics.get(bucket, {}))
+            metrics.setdefault('init_calls', 0)
+            metrics.setdefault('part_uploads', 0)
+            metrics.setdefault('completed_part_reuploads', 0)
+            metrics.setdefault('last_part_upload_id', '')
+            return self.respond(200, json.dumps(metrics).encode())
+        raw_length = self.headers.get('Content-Length', '0')
+        try:
+            length = int(raw_length)
+        except ValueError:
+            return self.respond(400)
+        if length < 0:
+            return self.respond(400)
         if length > 16 * 1024 * 1024:
             return self.respond(413)
         body = self.rfile.read(length) if length else b''
         url = urlsplit(self.path)
+        query_params = dict(parse_qsl(url.query, keep_blank_values=True))
         # S3 canonical paths preserve key separators. Spaces rejects signatures
         # using encoded separators even though the decoded object key matches.
         if '%2F' in url.path.upper():
@@ -113,14 +149,14 @@ class S3Handler(BaseHTTPRequestHandler):
         if path.startswith('/'):
             path = path[1:]
         bucket, _, key = path.partition('/')
-        anonymous_public = bucket == 'public' and self.command == 'GET' and not self.headers.get('Authorization')
+        anonymous_public = bucket == 'public' and self.command in ('GET', 'HEAD') and not self.headers.get('Authorization')
         if not self.authorized(body) and not anonymous_public:
             return self.respond(403)
         if not key:
-            if url.query == 'versioning':
+            if 'versioning' in query_params:
                 value = b'<Status>Enabled</Status>' if bucket == 'versioned' else b''
                 return self.respond(200, b'<VersioningConfiguration>' + value + b'</VersioningConfiguration>')
-            if url.query == 'lifecycle':
+            if 'lifecycle' in query_params:
                 if bucket == 'scoped-lifecycle':
                     return self.respond(403)
                 if bucket == 'lifecycle-unavailable':
@@ -132,9 +168,11 @@ class S3Handler(BaseHTTPRequestHandler):
                 return self.respond(404)
             return self.respond(200)
         identity = (bucket, key)
-        query = dict(parse_qsl(url.query, keep_blank_values=True))
+        query = query_params
         with self.lock:
             if 'uploads' in query and self.command == 'POST':
+                metrics = self.multipart_metrics.setdefault(bucket, {})
+                metrics['init_calls'] = metrics.get('init_calls', 0) + 1
                 upload_id = str(uuid.uuid4())
                 self.uploads[upload_id] = {'identity': identity, 'parts': {}}
                 if bucket == 'multipart-retry':
@@ -169,16 +207,43 @@ class S3Handler(BaseHTTPRequestHandler):
                         self.expired_parts.add(identity)
                         del self.uploads[upload_id]
                         return self.respond_unlocked(404, b'<Error><Code>NoSuchUpload</Code></Error>')
-                    attempt = self.part_attempts.get((identity, part), 0) + 1
-                    self.part_attempts[identity, part] = attempt
+                    attempt = self.part_attempts.get((upload_id, part), 0) + 1
+                    self.part_attempts[upload_id, part] = attempt
+                    metrics = self.multipart_metrics.setdefault(bucket, {})
+                    metrics['part_uploads'] = metrics.get('part_uploads', 0) + 1
+                    if part in upload['parts']:
+                        metrics['completed_part_reuploads'] = metrics.get('completed_part_reuploads', 0) + 1
+                    metrics['last_part_upload_id'] = upload_id
                     # Fail once after a durable first part. Retrying part 1 is
                     # forbidden so a non-resuming implementation cannot pass.
-                    if bucket == 'multipart-retry' and ((part == 2 and attempt == 1) or (part == 1 and attempt > 1)):
+                    if bucket == 'multipart-retry' and part == 2 and attempt == 1 and 1 not in upload['parts']:
+                        self.part_ready.wait_for(
+                            lambda: upload_id not in self.uploads or 1 in self.uploads[upload_id]['parts'],
+                            timeout=5,
+                        )
+                        upload = self.uploads.get(upload_id)
+                        if upload is None or upload['identity'] != identity:
+                            return self.respond_unlocked(404, b'<Error><Code>NoSuchUpload</Code></Error>')
+                        if 1 not in upload['parts']:
+                            return self.respond_unlocked(
+                                500, b'<Error><Code>InternalError</Code><Message>part 1 did not arrive before retry gate</Message></Error>')
+                    first_part_stored = 1 in upload['parts']
+                    if bucket == 'multipart-retry' and (
+                        (part == 2 and attempt == 1 and first_part_stored) or
+                        (part == 1 and attempt > 1)
+                    ):
                         return self.respond_unlocked(503)
                     etag = '"' + hashlib.md5(body).hexdigest() + '"'
                     upload['parts'][part] = (etag, body)
+                    if part == 1:
+                        self.part_ready.notify_all()
                     return self.respond_unlocked(200, headers={'ETag': etag})
                 if self.command == 'POST':
+                    if bucket == 'multipart-conflict' and identity not in self.expired_completions:
+                        self.expired_completions.add(identity)
+                        del self.uploads[upload_id]
+                        return self.respond_unlocked(409,
+                            b'<Error><Code>ConditionalRequestConflict</Code></Error>')
                     if bucket in ('multipart-expired', 'multipart-expired-200') and identity not in self.expired_completions:
                         self.expired_completions.add(identity)
                         del self.uploads[upload_id]
@@ -226,36 +291,95 @@ class S3Handler(BaseHTTPRequestHandler):
                         if stored is None or stored[0] != etag_text:
                             return self.respond_unlocked(200, b'<Error><Code>InvalidPart</Code></Error>')
                         values.append(stored[1])
-                    self.objects[identity] = b''.join(values)
+                    if self.headers.get('If-None-Match') == '*' and identity in self.objects:
+                        return self.respond_unlocked(412)
+                    completed_body = b''.join(values)
+                    multipart_etag = self._multipart_etag(values)
+                    self.objects[identity] = {
+                        'body': completed_body,
+                        'etag': multipart_etag,
+                    }
                     del self.uploads[upload_id]
                     if bucket == 'multipart-ambiguous':
                         return self.respond_unlocked(503)
-                    return self.respond_unlocked(200, b'<CompleteMultipartUploadResult/>')
+                    complete_result = (
+                        b'<CompleteMultipartUploadResult>'
+                        b'<ETag>' + multipart_etag.encode('ascii') + b'</ETag>'
+                        b'</CompleteMultipartUploadResult>'
+                    )
+                    return self.respond_unlocked(200, complete_result)
             if self.command == 'PUT':
-                self.objects[identity] = body
-                return self.respond_unlocked(200)
+                if self.headers.get('If-None-Match') == '*' and identity in self.objects:
+                    return self.respond_unlocked(412)
+                etag = self._singlepart_etag(body)
+                self.objects[identity] = {'body': body, 'etag': etag}
+                return self.respond_unlocked(200, headers={'ETag': etag})
             if self.command == 'DELETE':
                 if bucket == 'delete-retry' and '/recordings/' in key and identity not in self.failed_deletions:
                     self.failed_deletions.add(identity)
                     return self.respond_unlocked(503)
+                current = self.objects.get(identity)
+                condition = self.headers.get('If-Match')
+                if current is None:
+                    current_etag = None
+                elif isinstance(current, dict):
+                    current_etag = current['etag']
+                else:
+                    current_etag = self._singlepart_etag(current)
+                if condition and (current_etag is None or
+                                  (condition != '*' and condition != current_etag)):
+                    return self.respond_unlocked(412)
                 self.objects.pop(identity, None)
                 return self.respond_unlocked(204)
-            value = self.objects.get(identity)
-        if value is None:
+            entry = self.objects.get(identity)
+            if bucket == 'put-race' and self.command == 'HEAD' and '/recordings/' in key and entry is None:
+                race_body = b'concurrent destination'
+                self.objects[identity] = {'body': race_body, 'etag': self._singlepart_etag(race_body)}
+                return self.respond_unlocked(404)
+        if entry is None:
             return self.respond(404)
+        if isinstance(entry, dict):
+            value = entry['body']
+            etag = entry['etag']
+        else:
+            value = entry
+            etag = self._singlepart_etag(value)
+        condition = self.headers.get('If-Match')
+        if condition and condition != '*' and condition != etag:
+            return self.respond(412)
         if bucket == 'corrupt' and '/recordings/' in key and self.command == 'GET':
-            value = b'!' + value[1:]
+            if value:
+                value = bytes([value[0] ^ 0x01]) + value[1:]
         requested_range = self.headers.get('Range')
         if requested_range:
-            match = re.fullmatch(r'bytes=(\d+)-(\d+)', requested_range)
-            if not match:
+            total_length = len(value)
+            bounded = re.fullmatch(r'bytes=(\d+)-(\d+)', requested_range)
+            open_ended = re.fullmatch(r'bytes=(\d+)-', requested_range)
+            suffix = re.fullmatch(r'bytes=-(\d+)', requested_range)
+            if bounded:
+                start, end = map(int, bounded.groups())
+                if start > end or start >= total_length:
+                    return self.respond(416)
+                end = min(end, total_length - 1)
+            elif open_ended:
+                start = int(open_ended.group(1))
+                if start >= total_length:
+                    return self.respond(416)
+                end = total_length - 1
+            elif suffix:
+                suffix_length = int(suffix.group(1))
+                if suffix_length <= 0 or total_length == 0:
+                    return self.respond(416)
+                if suffix_length >= total_length:
+                    start = 0
+                else:
+                    start = total_length - suffix_length
+                end = total_length - 1
+            else:
                 return self.respond(416)
-            start, end = map(int, match.groups())
-            if start > end or start >= len(value):
-                return self.respond(416)
-            end = min(end, len(value) - 1)
-            return self.respond(206, value[start:end+1], {'Content-Range': f'bytes {start}-{end}/{len(value)}'})
-        return self.respond(200, value)
+            return self.respond(206, value[start:end+1], {
+                'Content-Range': f'bytes {start}-{end}/{total_length}', 'ETag': etag})
+        return self.respond(200, value, {'ETag': etag})
 
     do_GET = handle_request
     do_HEAD = handle_request

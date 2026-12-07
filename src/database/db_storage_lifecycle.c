@@ -96,7 +96,7 @@ static bool select_replica_target(const lifecycle_candidate_t *candidate,
                                   char uuid[LIGHTNVR_UUID_STRING_SIZE]) {
     storage_pool_t pool;
     if (db_storage_pool_get(candidate->replication_pool_uuid, &pool) !=
-            DB_STORAGE_POOL_OK || !pool.enabled) return false;
+            DB_STORAGE_POOL_OK || !pool.enabled || pool.member_count <= 0) return false;
     sqlite3 *db = get_db_handle();
     pthread_mutex_t *mutex = get_db_mutex();
     int selected = -1;
@@ -125,6 +125,25 @@ static bool select_replica_target(const lifecycle_candidate_t *candidate,
         }
     }
     if (selected < 0) return false;
+    if (strcmp(pool.strategy, "round_robin") == 0) {
+        sqlite3_stmt *statement = NULL;
+        int updated = 0;
+        pthread_mutex_lock(mutex);
+        if (sqlite3_prepare_v2(db,
+                "UPDATE storage_pools SET allocation_cursor=? WHERE uuid=? "
+                "AND revision=? AND allocation_cursor=? AND enabled=1;",
+                -1, &statement, NULL) == SQLITE_OK) {
+            sqlite3_bind_int(statement, 1, (selected + 1) % pool.member_count);
+            sqlite3_bind_text(statement, 2, pool.uuid, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_int64(statement, 3, pool.revision);
+            sqlite3_bind_int(statement, 4, pool.allocation_cursor);
+            if (sqlite3_step(statement) == SQLITE_DONE)
+                updated = sqlite3_changes(db);
+        }
+        if (statement) sqlite3_finalize(statement);
+        pthread_mutex_unlock(mutex);
+        if (updated != 1) return false;
+    }
     safe_strcpy(uuid, pool.members[selected].target_uuid,
                 LIGHTNVR_UUID_STRING_SIZE, 0);
     return true;
@@ -248,6 +267,83 @@ static int lifecycle_expire(int maximum) {
     if (result != SQLITE_DONE && result != SQLITE_ROW) return -1;
     int accepted = 0;
     for (int i = 0; i < count; i++) if (storage_recording_expire_policy(ids[i]) >= 0) accepted++;
+    return accepted;
+}
+
+static int lifecycle_enforce_archive_budgets(int maximum) {
+    if (maximum < 1) return 0;
+    if (maximum > LIFECYCLE_CANDIDATE_MAX) maximum = LIFECYCLE_CANDIDATE_MAX;
+
+    sqlite3 *db = NULL;
+    if (db_open_readonly_connection(&db) != 0) return -1;
+    uint64_t ids[LIFECYCLE_CANDIDATE_MAX];
+    int count = 0;
+    sqlite3_stmt *targets = NULL;
+    int result = sqlite3_prepare_v2(db,
+        "SELECT uuid,archive_budget_bytes,recording_bytes "
+        "FROM storage_targets WHERE target_type='s3' AND enabled=1 "
+        "AND archive_budget_bytes>0 AND recording_bytes>archive_budget_bytes;",
+        -1, &targets, NULL);
+    if (result != SQLITE_OK) goto done;
+
+    while (count < maximum && (result = sqlite3_step(targets)) == SQLITE_ROW) {
+        const char *target_uuid = (const char *)sqlite3_column_text(targets, 0);
+        sqlite3_int64 budget = sqlite3_column_int64(targets, 1);
+        sqlite3_int64 occupied = sqlite3_column_int64(targets, 2);
+        sqlite3_stmt *pending = NULL;
+        int rc = sqlite3_prepare_v2(db,
+            "SELECT COALESCE(SUM(size_bytes),0) FROM recordings "
+            "WHERE storage_target_uuid=? AND deletion_pending=1;",
+            -1, &pending, NULL);
+        if (rc == SQLITE_OK) {
+            sqlite3_bind_text(pending, 1, target_uuid, -1, SQLITE_TRANSIENT);
+            rc = sqlite3_step(pending);
+        }
+        sqlite3_int64 pending_bytes = rc == SQLITE_ROW ? sqlite3_column_int64(pending, 0) : 0;
+        if (pending) sqlite3_finalize(pending);
+        if (rc != SQLITE_ROW) { result = rc; break; }
+        sqlite3_int64 needed = occupied - pending_bytes - budget;
+        if (needed <= 0) continue;
+
+        sqlite3_stmt *candidates = NULL;
+        rc = sqlite3_prepare_v2(db,
+            "SELECT r.id,r.size_bytes FROM recordings r "
+            "LEFT JOIN storage_policy_versions v ON v.uuid=r.storage_policy_uuid "
+            "AND v.revision=r.storage_policy_version "
+            "LEFT JOIN storage_policies p ON p.uuid=COALESCE(r.storage_policy_uuid,"
+            "substr(r.placement_reason,instr(r.placement_reason,':')+1)) AND v.uuid IS NULL "
+            "WHERE r.storage_target_uuid=? AND r.is_complete=1 AND r.deletion_pending=0 "
+            "AND r.protected=0 AND (COALESCE(r.retention_override_days,-1)<0 "
+            "OR (r.retention_override_days>0 AND "
+            "r.start_time<strftime('%s','now')-r.retention_override_days*86400)) "
+            "AND r.start_time<strftime('%s','now')-COALESCE(v.minimum_retention_days,"
+            "p.minimum_retention_days,0)*86400 "
+            "AND NOT EXISTS(SELECT 1 FROM storage_recording_copies c WHERE c.recording_id=r.id) "
+            "AND NOT EXISTS(SELECT 1 FROM storage_migration_jobs j WHERE j.recording_id=r.id "
+            "AND j.state IN('copying','verifying','committing')) "
+            "ORDER BY r.start_time LIMIT ?;",
+            -1, &candidates, NULL);
+        if (rc == SQLITE_OK) {
+            sqlite3_bind_text(candidates, 1, target_uuid, -1, SQLITE_TRANSIENT);
+            sqlite3_bind_int(candidates, 2, maximum - count);
+            while (count < maximum && needed > 0 &&
+                   (rc = sqlite3_step(candidates)) == SQLITE_ROW) {
+                ids[count++] = (uint64_t)sqlite3_column_int64(candidates, 0);
+                needed -= sqlite3_column_int64(candidates, 1);
+            }
+        }
+        if (candidates) sqlite3_finalize(candidates);
+        if (rc != SQLITE_DONE && rc != SQLITE_ROW) { result = rc; break; }
+    }
+
+done:
+    if (targets) sqlite3_finalize(targets);
+    db_close_readonly_connection(db);
+    if (result != SQLITE_DONE && result != SQLITE_ROW) return -1;
+    int accepted = 0;
+    for (int i = 0; i < count; i++) {
+        if (storage_recording_delete_archive_budget(ids[i]) >= 0) accepted++;
+    }
     return accepted;
 }
 
@@ -427,11 +523,13 @@ static int lifecycle_reconcile(void) {
     const char *failed_sql =
         "SELECT p.uuid,r.id,j.uuid,COALESCE(j.last_error,'') FROM "
         "storage_migration_jobs j JOIN recordings r ON r.id=j.recording_id "
-        "JOIN storage_recording_policies p ON p.recording_id=r.id AND p.uuid=substr(r.placement_reason,"
-        "instr(r.placement_reason,':')+1) WHERE j.state='failed' AND NOT EXISTS("
+        "JOIN storage_recording_policies p ON p.recording_id=r.id AND "
+        "p.uuid=COALESCE(r.storage_policy_uuid,substr(r.placement_reason,"
+        "instr(r.placement_reason,':')+1)) WHERE j.state='failed' AND NOT EXISTS("
         "SELECT 1 FROM storage_migration_jobs newer WHERE "
         "newer.recording_id=j.recording_id AND newer.state='completed' AND "
-        "newer.created_at>=j.created_at);";
+        "newer.created_at>=j.created_at AND newer.operation=j.operation AND "
+        "newer.destination_target_uuid=j.destination_target_uuid);";
     statement = NULL;
     result = sqlite3_prepare_v2(db, failed_sql, -1, &statement, NULL);
     while ((result == SQLITE_OK || result == SQLITE_ROW) &&
@@ -443,7 +541,8 @@ static int lifecycle_reconcile(void) {
         char scope[96];
         char details[STORAGE_MIGRATION_ERROR_MAX];
         snprintf(scope, sizeof(scope), "job:%s", job ? job : "unknown");
-        snprintf(details, sizeof(details), "%s", error ? error : "Migration failed");
+        snprintf(details, sizeof(details), "%s",
+                 (error && error[0] != '\0') ? error : "Migration failed");
         if (collect_violation(&violations, policy, recording_id, scope,
                              "migration_failed", details) == 0) active++;
         else { result = SQLITE_NOMEM; break; }
@@ -523,6 +622,7 @@ static int lifecycle_reconcile(void) {
         "FROM storage_policies p LEFT JOIN storage_targets pt ON "
         "pt.uuid=p.primary_target_uuid LEFT JOIN recordings r ON "
         "p.uuid=COALESCE(r.storage_policy_uuid,substr(r.placement_reason,instr(r.placement_reason,':')+1)) "
+        "AND r.start_time>=strftime('%s','now')-2592000 "
         "WHERE p.enabled=1 AND p.minimum_retention_days>0 GROUP BY p.uuid;";
     statement = NULL;
     result = sqlite3_prepare_v2(db, minimum_sql, -1, &statement, NULL);
@@ -608,6 +708,14 @@ int db_storage_lifecycle_expire(int maximum) {
     log_debug("Storage lifecycle expire: starting");
     int result = lifecycle_expire(maximum);
     log_lifecycle_duration("expire", start, result);
+    return result;
+}
+
+int db_storage_lifecycle_enforce_archive_budgets(int maximum) {
+    struct timespec start;
+    clock_gettime(CLOCK_MONOTONIC, &start);
+    int result = lifecycle_enforce_archive_budgets(maximum);
+    log_lifecycle_duration("archive budget", start, result);
     return result;
 }
 

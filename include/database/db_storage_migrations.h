@@ -45,6 +45,20 @@ typedef struct {
     int64_t updated_at;
     int64_t started_at;
     int64_t completed_at;
+    bool source_identity_known;
+    uint64_t source_dev;
+    uint64_t source_ino;
+    int64_t source_ctime_sec;
+    int64_t source_ctime_nsec;
+    char source_etag[192];
+    bool destination_identity_known;
+    uint64_t destination_dev;
+    uint64_t destination_ino;
+    int64_t destination_ctime_sec;
+    int64_t destination_ctime_nsec;
+    char staging_path[MAX_PATH_LENGTH];
+    uint64_t staging_dev;
+    uint64_t staging_ino;
 } storage_migration_job_t;
 
 typedef enum {
@@ -69,8 +83,27 @@ db_storage_migration_result_t db_storage_migration_get(
     const char *uuid, storage_migration_job_t *job);
 int db_storage_migration_list(storage_migration_job_t *jobs, int max_count);
 
-/* Claim one due or restart-interrupted job. Returns 1, 0, or -1. */
+/* Claim one queued, retry-due, or cleanup-due job. Returns 1, 0, or -1. */
 int db_storage_migration_claim_due(storage_migration_job_t *job);
+/* Reclaim an interrupted transfer only while holding the exclusive worker
+ * lifecycle lock; active transfers must never enter this query. */
+int db_storage_migration_claim_interrupted(storage_migration_job_t *job);
+/* Capture a move source once; retries must keep the original inode identity. */
+db_storage_migration_result_t db_storage_migration_bind_source_identity(
+    const char *uuid, uint64_t dev, uint64_t ino,
+    int64_t ctime_sec, int64_t ctime_nsec, storage_migration_job_t *job);
+db_storage_migration_result_t db_storage_migration_bind_source_etag(
+    const char *uuid, const char *etag, storage_migration_job_t *job);
+db_storage_migration_result_t db_storage_migration_bind_staging(
+    const char *uuid, const char *path, uint64_t dev, uint64_t ino);
+db_storage_migration_result_t db_storage_migration_clear_staging(const char *uuid,
+    const char *path, uint64_t dev, uint64_t ino);
+/* Lexical resume point for bounded scans of pre-job-scoped reclaim directories. */
+db_storage_migration_result_t db_storage_migration_legacy_scan_cursor(
+    const storage_migration_job_t *job, const char *next, char cursor[64]);
+/* Refresh ctime only after the same source inode was safely restored. */
+db_storage_migration_result_t db_storage_migration_refresh_source_ctime(
+    const storage_migration_job_t *job, int64_t ctime_sec, int64_t ctime_nsec);
 db_storage_migration_result_t db_storage_migration_update_progress(
     const char *uuid, const char *state, uint64_t bytes_copied,
     uint64_t bytes_total);

@@ -10,6 +10,7 @@
 #define _POSIX_C_SOURCE 200809L
 
 #include <sqlite3.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -29,6 +30,16 @@
 
 static char storage_root[] = "/tmp/lightnvr-deletion-ledger-XXXXXX";
 static const char *payload = "ledger payload";
+static const char *access_error_path;
+
+int __real_access(const char *path, int mode);
+int __wrap_access(const char *path, int mode) {
+    if (access_error_path && strcmp(path, access_error_path) == 0) {
+        errno = EACCES;
+        return -1;
+    }
+    return __real_access(path, mode);
+}
 
 static void sql(const char *statement) {
     char *error = NULL;
@@ -180,6 +191,22 @@ static void test_existing_derivatives_are_journaled_and_removed(void) {
     TEST_ASSERT_EQUAL_INT(0, scalar("SELECT count(*) FROM recordings;"));
 }
 
+static void test_unknown_derivative_existence_defers_deletion(void) {
+    char path[MAX_PATH_LENGTH], thumbnail[MAX_PATH_LENGTH];
+    uint64_t id = add_recording("unknown-derivative", path);
+    snprintf(thumbnail, sizeof(thumbnail), "%s/thumbnails/%llu_0.jpg",
+             storage_root, (unsigned long long)id);
+    write_file(thumbnail);
+    access_error_path = thumbnail;
+    int result = storage_recording_delete(id, "unit", NULL);
+    access_error_path = NULL;
+    TEST_ASSERT_EQUAL_INT(-1, result);
+    TEST_ASSERT_EQUAL_INT(1, scalar("SELECT count(*) FROM recordings;"));
+    TEST_ASSERT_EQUAL_INT(0, scalar("SELECT count(*) FROM storage_deletions;"));
+    TEST_ASSERT_EQUAL_INT(0, __real_access(path, F_OK));
+    TEST_ASSERT_EQUAL_INT(0, __real_access(thumbnail, F_OK));
+}
+
 static void test_deletion_finalizes_only_its_own_ledger_entry(void) {
     char path[MAX_PATH_LENGTH];
     uint64_t first = add_recording("pending-1", path);
@@ -277,9 +304,10 @@ static void test_ledger_indexes_exist_and_serve_hot_path(void) {
     TEST_ASSERT_NOT_NULL_MESSAGE(strstr(plan, "idx_recordings_deletion_pending"), plan);
     TEST_ASSERT_NOT_NULL_MESSAGE(strstr(plan, "idx_storage_deletion_recording"), plan);
     /* Worker due-object window: the partial index over open objects. */
-    query_plan("SELECT o.id FROM storage_deletion_objects o WHERE o.id IN (SELECT id FROM storage_deletion_objects "
-               "WHERE state<>'completed' AND next_attempt_at<=strftime('%s','now') ORDER BY next_attempt_at,id LIMIT ?1) "
-               "ORDER BY o.id LIMIT ?3;", plan, sizeof(plan));
+    query_plan("SELECT o.id FROM storage_deletion_objects o LEFT JOIN storage_targets t ON t.uuid=o.target_uuid "
+               "WHERE o.state<>'completed' AND o.next_attempt_at<=strftime('%s','now') "
+               "AND (?2=0 OR COALESCE(t.target_type,'filesystem')='filesystem') "
+               "ORDER BY o.next_attempt_at,o.id LIMIT ?3;", plan, sizeof(plan));
     TEST_ASSERT_NOT_NULL_MESSAGE(strstr(plan, "idx_storage_deletion_object_open"), plan);
     /* Prune: completed_at range, objects by deletion_uuid. */
     query_plan("DELETE FROM storage_deletion_objects WHERE deletion_uuid IN (SELECT uuid FROM storage_deletions "
@@ -300,6 +328,7 @@ int main(void) {
     RUN_TEST(test_missing_derivatives_create_one_object_row);
     RUN_TEST(test_live_recording_cannot_be_deleted_by_id);
     RUN_TEST(test_existing_derivatives_are_journaled_and_removed);
+    RUN_TEST(test_unknown_derivative_existence_defers_deletion);
     RUN_TEST(test_deletion_finalizes_only_its_own_ledger_entry);
     RUN_TEST(test_prune_completed_removes_old_rows_only);
     RUN_TEST(test_ledger_indexes_exist_and_serve_hot_path);

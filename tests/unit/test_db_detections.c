@@ -26,6 +26,43 @@
 #include "video/detection_result.h"
 
 static char TEST_DB_PATH[] = "/tmp/lightnvr_unit_detections_test.XXXXXX.db";
+static bool inject_step_interrupt, step_interrupt_hit;
+static int inject_step_interrupt_countdown;
+
+int __real_sqlite3_step(sqlite3_stmt *statement);
+int __wrap_sqlite3_step(sqlite3_stmt *statement) {
+    const char *sql = sqlite3_sql(statement);
+    if (inject_step_interrupt && sql &&
+        strstr(sql, "FROM detections WHERE stream_name = ?") &&
+        strstr(sql, "ORDER BY timestamp DESC LIMIT ?")) {
+        if (inject_step_interrupt_countdown > 0) {
+            inject_step_interrupt_countdown--;
+        }
+        if (inject_step_interrupt_countdown <= 0) {
+            inject_step_interrupt = false;
+            step_interrupt_hit = true;
+            return SQLITE_INTERRUPT;
+        }
+    }
+    return __real_sqlite3_step(statement);
+}
+
+/* matching_step_to_interrupt is one-based: 1 interrupts the first matching
+ * sqlite3_step, 2 the second. Nonpositive values disable injection.
+ */
+static void sqlite_test_inject_interrupt_on_matching_step(int matching_step_to_interrupt) {
+    inject_step_interrupt = matching_step_to_interrupt > 0;
+    inject_step_interrupt_countdown = matching_step_to_interrupt;
+    step_interrupt_hit = false;
+}
+
+static void sqlite_test_inject_interrupt_on_step(int enabled) {
+    sqlite_test_inject_interrupt_on_matching_step(enabled != 0 ? 1 : 0);
+}
+
+static bool sqlite_test_interrupt_on_step_was_hit(void) {
+    return step_interrupt_hit;
+}
 
 static detection_result_t make_result(const char *label, float conf) {
     detection_result_t r;
@@ -127,8 +164,9 @@ static int abort_runaway_query(void *context) {
     return progress->calls > progress->abort_after;
 }
 
-void setUp(void)    { clear_detections(); }
+void setUp(void)    { inject_step_interrupt = step_interrupt_hit = false; clear_detections(); }
 void tearDown(void) {
+    inject_step_interrupt = false;
     if (g_fixture_stmt != NULL) {
         sqlite3_finalize(g_fixture_stmt);
         g_fixture_stmt = NULL;
@@ -220,6 +258,24 @@ void test_get_detections_time_range(void) {
     TEST_ASSERT_EQUAL_STRING("at_start", out.detections[2].label);
 }
 
+void test_get_detections_time_range_with_max_age(void) {
+    time_t now = time(NULL);
+    time_t start = now - 120;
+    time_t end = now;
+    int max_age = 30;
+
+    detection_result_t old_in_range = make_result("old_in_range", 0.8f);
+    detection_result_t recent_in_range = make_result("recent_in_range", 0.8f);
+
+    TEST_ASSERT_EQUAL_INT(0, store_detections_in_db("cam2_max_age", &old_in_range, now - 90, 0));
+    TEST_ASSERT_EQUAL_INT(0, store_detections_in_db("cam2_max_age", &recent_in_range, now - 10, 0));
+
+    detection_result_t out;
+    int n = get_detections_from_db_time_range("cam2_max_age", &out, max_age, start, end);
+    TEST_ASSERT_EQUAL_INT(1, n);
+    TEST_ASSERT_EQUAL_STRING("recent_in_range", out.detections[0].label);
+}
+
 void test_time_range_preserves_track_and_zone(void) {
     detection_result_t row = make_result("person", 0.9f);
     row.detections[0].track_id = 42;
@@ -266,6 +322,7 @@ void test_readonly_detections_preserve_track_and_zone(void) {
         {0, now - 1, 0, 2, {"after_end", "tracked"}},
         {0, 0, now + 1, 3, {"tracked", "before_start", "too_old"}},
         {0, now - 1, now + 1, 1, {"tracked"}},
+        {5, now - 20, now + 1, 1, {"tracked"}},
     };
     for (size_t i = 0; i < sizeof(cases) / sizeof(cases[0]); i++) {
         detection_result_t out;
@@ -304,6 +361,14 @@ void test_camera_readonly_detections_preserve_track_and_zone(void) {
         0, now - 1, now + 1));
     TEST_ASSERT_EQUAL_INT(23, out.detections[0].track_id);
     TEST_ASSERT_EQUAL_STRING("side", out.detections[0].zone_id);
+
+    detection_result_t old = make_result("old-camera", 0.8f);
+    TEST_ASSERT_EQUAL_INT(0, store_detections_in_db_for_camera(
+        "camera-readonly", "cam_readonly_scope", &old, now - 10, 0));
+    TEST_ASSERT_EQUAL_INT(1, get_detection_results_for_camera_readonly(
+        "camera-readonly", "cam_readonly_scope", &out, timestamps, NULL,
+        5, now - 20, now + 1));
+    TEST_ASSERT_EQUAL_STRING("tracked-camera", out.detections[0].label);
 }
 
 void test_camera_labels_keep_smallest_across_cameras(void) {
@@ -333,17 +398,24 @@ void test_get_detections_time_range_reports_step_error(void) {
     TEST_ASSERT_EQUAL_INT(1, get_detections_from_db_time_range(
         "cam_step_error", &out, 0, now - 1, now + 1));
 
-    query_progress_t progress = {.calls = 0, .abort_after = 5};
-    sqlite3_progress_handler(db, 1, abort_runaway_query, &progress);
+    /* Inject SQLITE_INTERRUPT specifically at sqlite3_step so this test
+     * exercises step-error handling rather than prepare-time interruption. */
+    sqlite_test_inject_interrupt_on_step(1);
     int result = get_detections_from_db_time_range(
         "cam_step_error", &out, 0, now - 1, now + 1);
-    sqlite3_progress_handler(db, 0, NULL, NULL);
-
-    TEST_ASSERT_GREATER_THAN(1, progress.calls);
+    TEST_ASSERT_TRUE(sqlite_test_interrupt_on_step_was_hit());
     TEST_ASSERT_EQUAL_INT(-1, result);
-    TEST_ASSERT_TRUE(progress.calls >= progress.abort_after);
+    sqlite_test_inject_interrupt_on_step(0);
     TEST_ASSERT_EQUAL_INT(1, get_detections_from_db_time_range(
         "cam_step_error", &out, 0, now - 1, now + 1));
+
+    /* Also fail after one row has been read, on the next sqlite3_step. */
+    sqlite_test_inject_interrupt_on_matching_step(2);
+    result = get_detections_from_db_time_range(
+        "cam_step_error", &out, 0, now - 1, now + 1);
+    TEST_ASSERT_TRUE(sqlite_test_interrupt_on_step_was_hit());
+    TEST_ASSERT_EQUAL_INT(-1, result);
+    sqlite_test_inject_interrupt_on_step(0);
 }
 
 /* A point detection with no stored end stays a point; only an open
@@ -365,6 +437,7 @@ void test_null_detection_end_respects_source_in_unbounded_queries(void) {
         int count = get_detection_results_readonly(
             "cam_null_end", &result, starts, ends, 0, 0,
             with_end_filter ? now : 0);
+        time_t after_query = time(NULL);
         TEST_ASSERT_EQUAL_INT(2, count);
         TEST_ASSERT_EQUAL_STRING("point", result.detections[0].label);
         TEST_ASSERT_EQUAL_INT64(point_time, starts[0]);
@@ -372,6 +445,7 @@ void test_null_detection_end_respects_source_in_unbounded_queries(void) {
         TEST_ASSERT_EQUAL_STRING("motion", result.detections[1].label);
         TEST_ASSERT_EQUAL_INT64(point_time - 1, starts[1]);
         TEST_ASSERT_GREATER_OR_EQUAL_INT64(now - 2, ends[1]);
+        TEST_ASSERT_LESS_OR_EQUAL_INT64(after_query, ends[1]);
     }
 }
 
@@ -409,18 +483,37 @@ void test_delete_old_detections(void) {
 void test_global_prune_batches_and_preserves_open_motion(void) {
     sqlite3 *db = get_db_handle();
     time_t now = time(NULL);
-    TEST_ASSERT_EQUAL_INT(SQLITE_OK, sqlite3_prepare_v2(db,
+    int rc = sqlite3_exec(db, "BEGIN TRANSACTION;", NULL, NULL, NULL);
+    TEST_ASSERT_EQUAL_INT(SQLITE_OK, rc);
+    rc = sqlite3_prepare_v2(db,
         "INSERT INTO detections (stream_name, timestamp, label, confidence, source) "
         "VALUES ('prune_many', ?, 'old-point', 0.5, '');",
-        -1, &g_fixture_stmt, NULL));
-    for (int i = 0; i < 1001; i++) {
-        sqlite3_bind_int64(g_fixture_stmt, 1, (sqlite3_int64)(now - 500));
-        TEST_ASSERT_EQUAL_INT(SQLITE_DONE, sqlite3_step(g_fixture_stmt));
-        sqlite3_reset(g_fixture_stmt);
-        sqlite3_clear_bindings(g_fixture_stmt);
+        -1, &g_fixture_stmt, NULL);
+    if (rc != SQLITE_OK) {
+        sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
     }
-    TEST_ASSERT_EQUAL_INT(SQLITE_OK, sqlite3_finalize(g_fixture_stmt));
+    TEST_ASSERT_EQUAL_INT(SQLITE_OK, rc);
+    int insert_rc = SQLITE_OK;
+    for (int i = 0; i < 1001; i++) {
+        insert_rc = sqlite3_bind_int64(g_fixture_stmt, 1, (sqlite3_int64)(now - 500));
+        if (insert_rc != SQLITE_OK) break;
+        insert_rc = sqlite3_step(g_fixture_stmt);
+        if (insert_rc != SQLITE_DONE) break;
+        insert_rc = sqlite3_reset(g_fixture_stmt);
+        if (insert_rc != SQLITE_OK) break;
+        insert_rc = sqlite3_clear_bindings(g_fixture_stmt);
+        if (insert_rc != SQLITE_OK) break;
+    }
+    rc = sqlite3_finalize(g_fixture_stmt);
     g_fixture_stmt = NULL;
+    if (insert_rc != SQLITE_OK || rc != SQLITE_OK) {
+        sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+    }
+    TEST_ASSERT_EQUAL_INT(SQLITE_OK, insert_rc);
+    TEST_ASSERT_EQUAL_INT(SQLITE_OK, rc);
+    rc = sqlite3_exec(db, "COMMIT;", NULL, NULL, NULL);
+    if (rc != SQLITE_OK) sqlite3_exec(db, "ROLLBACK;", NULL, NULL, NULL);
+    TEST_ASSERT_EQUAL_INT(SQLITE_OK, rc);
     TEST_ASSERT_EQUAL_INT(SQLITE_OK, sqlite3_exec(db,
         "INSERT INTO detections (stream_name, timestamp, label, confidence, source, event_end_time) "
         "VALUES ('prune_many', strftime('%s','now')-500, 'closed-motion', 0.5, 'external_motion', strftime('%s','now')-200),"
@@ -964,6 +1057,23 @@ void test_store_max_detections(void) {
     memset(&out, 0, sizeof(out));
     int count = get_detections_from_db_time_range("cam7", &out, 0, ts - 1, ts + 1);
     TEST_ASSERT_EQUAL_INT(MAX_DETECTIONS, count);
+    TEST_ASSERT_EQUAL_INT(MAX_DETECTIONS, out.count);
+
+    /* Overflow coverage: insert one more (newer) row in a separate valid call. */
+    detection_result_t extra;
+    memset(&extra, 0, sizeof(extra));
+    extra.count = 1;
+    snprintf(extra.detections[0].label, MAX_LABEL_LENGTH, "overflow_newest");
+    extra.detections[0].confidence = 0.9f;
+    extra.detections[0].track_id = -1;
+    rc = store_detections_in_db("cam7", &extra, ts + 1, 0);
+    TEST_ASSERT_EQUAL_INT(0, rc);
+
+    memset(&out, 0, sizeof(out));
+    count = get_detections_from_db_time_range("cam7", &out, 0, ts - 1, ts + 2);
+    TEST_ASSERT_EQUAL_INT(MAX_DETECTIONS, count);
+    TEST_ASSERT_EQUAL_INT(MAX_DETECTIONS, out.count);
+    TEST_ASSERT_EQUAL_STRING("overflow_newest", out.detections[0].label);
 }
 
 void test_external_motion_interval_spans_later_recording_segment(void) {
@@ -1189,6 +1299,7 @@ int main(void) {
     RUN_TEST(test_store_preserves_explicit_camera_uuid);
     RUN_TEST(test_store_rejects_invalid_detection_counts);
     RUN_TEST(test_get_detections_time_range);
+    RUN_TEST(test_get_detections_time_range_with_max_age);
     RUN_TEST(test_time_range_preserves_track_and_zone);
     RUN_TEST(test_readonly_detections_preserve_track_and_zone);
     RUN_TEST(test_camera_readonly_detections_preserve_track_and_zone);

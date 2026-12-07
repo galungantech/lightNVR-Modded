@@ -2368,6 +2368,76 @@ static const char migration_0097_down[] =
     "DROP INDEX IF EXISTS idx_detections_retention_point;\n"
     "DROP INDEX IF EXISTS idx_detections_retention_end;";
 
+static const char migration_0098_up[] =
+    "ALTER TABLE storage_migration_jobs ADD COLUMN source_identity_known INTEGER NOT NULL DEFAULT 0;\n"
+    "ALTER TABLE storage_migration_jobs ADD COLUMN source_dev INTEGER NOT NULL DEFAULT 0;\n"
+    "ALTER TABLE storage_migration_jobs ADD COLUMN source_ino INTEGER NOT NULL DEFAULT 0;\n"
+    "ALTER TABLE storage_migration_jobs ADD COLUMN source_ctime_sec INTEGER NOT NULL DEFAULT 0;\n"
+    "ALTER TABLE storage_migration_jobs ADD COLUMN source_ctime_nsec INTEGER NOT NULL DEFAULT 0;";
+
+static const char migration_0098_down[] =
+    "ALTER TABLE storage_migration_jobs DROP COLUMN source_ctime_nsec;\n"
+    "ALTER TABLE storage_migration_jobs DROP COLUMN source_ctime_sec;\n"
+    "ALTER TABLE storage_migration_jobs DROP COLUMN source_ino;\n"
+    "ALTER TABLE storage_migration_jobs DROP COLUMN source_dev;\n"
+    "ALTER TABLE storage_migration_jobs DROP COLUMN source_identity_known;";
+
+static const char migration_0099_up[] =
+    "ALTER TABLE storage_deletion_objects ADD COLUMN deletion_kind TEXT NOT NULL DEFAULT 'ordinary'\n"
+    "    CHECK (deletion_kind IN ('ordinary','verified_source','abort_upload'));\n"
+    "ALTER TABLE storage_deletion_objects ADD COLUMN migration_job_uuid TEXT NOT NULL DEFAULT '';\n"
+    "ALTER TABLE storage_deletion_objects ADD COLUMN source_checksum TEXT NOT NULL DEFAULT '';\n"
+    "ALTER TABLE storage_deletion_objects ADD COLUMN source_identity_known INTEGER NOT NULL DEFAULT 0;\n"
+    "ALTER TABLE storage_deletion_objects ADD COLUMN source_dev INTEGER NOT NULL DEFAULT 0;\n"
+    "ALTER TABLE storage_deletion_objects ADD COLUMN source_ino INTEGER NOT NULL DEFAULT 0;\n"
+    "ALTER TABLE storage_deletion_objects ADD COLUMN source_ctime_sec INTEGER NOT NULL DEFAULT 0;\n"
+    "ALTER TABLE storage_deletion_objects ADD COLUMN source_ctime_nsec INTEGER NOT NULL DEFAULT 0;";
+
+static const char migration_0099_down[] =
+    "ALTER TABLE storage_deletion_objects DROP COLUMN source_ctime_nsec;\n"
+    "ALTER TABLE storage_deletion_objects DROP COLUMN source_ctime_sec;\n"
+    "ALTER TABLE storage_deletion_objects DROP COLUMN source_ino;\n"
+    "ALTER TABLE storage_deletion_objects DROP COLUMN source_dev;\n"
+    "ALTER TABLE storage_deletion_objects DROP COLUMN source_identity_known;\n"
+    "ALTER TABLE storage_deletion_objects DROP COLUMN source_checksum;\n"
+    "ALTER TABLE storage_deletion_objects DROP COLUMN migration_job_uuid;\n"
+    "ALTER TABLE storage_deletion_objects DROP COLUMN deletion_kind;";
+
+static const char migration_0100_up[] =
+    "ALTER TABLE storage_migration_jobs ADD COLUMN source_etag TEXT NOT NULL DEFAULT '';\n"
+    "ALTER TABLE storage_migration_jobs ADD COLUMN staging_path TEXT NOT NULL DEFAULT '';\n"
+    "ALTER TABLE storage_migration_jobs ADD COLUMN staging_dev INTEGER NOT NULL DEFAULT 0;\n"
+    "ALTER TABLE storage_migration_jobs ADD COLUMN staging_ino INTEGER NOT NULL DEFAULT 0;\n"
+    "ALTER TABLE storage_deletion_objects ADD COLUMN source_etag TEXT NOT NULL DEFAULT '';";
+
+static const char migration_0100_down[] =
+    "ALTER TABLE storage_deletion_objects DROP COLUMN source_etag;\n"
+    "ALTER TABLE storage_migration_jobs DROP COLUMN staging_ino;\n"
+    "ALTER TABLE storage_migration_jobs DROP COLUMN staging_dev;\n"
+    "ALTER TABLE storage_migration_jobs DROP COLUMN staging_path;\n"
+    "ALTER TABLE storage_migration_jobs DROP COLUMN source_etag;";
+
+static const char migration_0101_up[] =
+    "ALTER TABLE storage_migration_jobs ADD COLUMN destination_identity_known INTEGER NOT NULL DEFAULT 0;\n"
+    "ALTER TABLE storage_migration_jobs ADD COLUMN destination_dev INTEGER NOT NULL DEFAULT 0;\n"
+    "ALTER TABLE storage_migration_jobs ADD COLUMN destination_ino INTEGER NOT NULL DEFAULT 0;\n"
+    "ALTER TABLE storage_migration_jobs ADD COLUMN destination_ctime_sec INTEGER NOT NULL DEFAULT 0;\n"
+    "ALTER TABLE storage_migration_jobs ADD COLUMN destination_ctime_nsec INTEGER NOT NULL DEFAULT 0;";
+
+static const char migration_0101_down[] =
+    "ALTER TABLE storage_migration_jobs DROP COLUMN destination_ctime_nsec;\n"
+    "ALTER TABLE storage_migration_jobs DROP COLUMN destination_ctime_sec;\n"
+    "ALTER TABLE storage_migration_jobs DROP COLUMN destination_ino;\n"
+    "ALTER TABLE storage_migration_jobs DROP COLUMN destination_dev;\n"
+    "ALTER TABLE storage_migration_jobs DROP COLUMN destination_identity_known;";
+
+static const char migration_0102_up[] =
+    "ALTER TABLE storage_migration_jobs\n"
+    "    ADD COLUMN legacy_staging_scan_cursor TEXT NOT NULL DEFAULT '';";
+
+static const char migration_0102_down[] =
+    "ALTER TABLE storage_migration_jobs DROP COLUMN legacy_staging_scan_cursor;";
+
 static const migration_t embedded_migrations_data[] = {
     {
         .version = "0001",
@@ -3048,8 +3118,43 @@ static const migration_t embedded_migrations_data[] = {
         .sql_down = migration_0097_down,
         .is_embedded = true
     },
+    {
+        .version = "0098",
+        .description = "storage_migration_source_identity",
+        .sql_up = migration_0098_up,
+        .sql_down = migration_0098_down,
+        .is_embedded = true
+    },
+    {
+        .version = "0099",
+        .description = "storage_deletion_object_ownership",
+        .sql_up = migration_0099_up,
+        .sql_down = migration_0099_down,
+        .is_embedded = true
+    },
+    {
+        .version = "0100",
+        .description = "storage_migration_source_etag",
+        .sql_up = migration_0100_up,
+        .sql_down = migration_0100_down,
+        .is_embedded = true
+    },
+    {
+        .version = "0101",
+        .description = "storage_migration_destination_identity",
+        .sql_up = migration_0101_up,
+        .sql_down = migration_0101_down,
+        .is_embedded = true
+    },
+    {
+        .version = "0102",
+        .description = "storage_migration_legacy_scan_cursor",
+        .sql_up = migration_0102_up,
+        .sql_down = migration_0102_down,
+        .is_embedded = true
+    },
 };
 
-#define EMBEDDED_MIGRATIONS_COUNT 97
+#define EMBEDDED_MIGRATIONS_COUNT 102
 
 #endif /* DB_EMBEDDED_MIGRATIONS_H */

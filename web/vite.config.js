@@ -13,12 +13,15 @@ import * as fsPromises from 'fs/promises';
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 
-const MISSING_APP_JS_IMPORTERS = ['streams.html'];
 const MIN_COMPRESSION_SIZE_BYTES = 1024;
+let resolveSourcemapCleanupGlob;
+const sourcemapCleanupGlob = new Promise((resolve) => {
+  resolveSourcemapCleanupGlob = resolve;
+});
 const legacyBrowserSupport = process.env.LIGHTNVR_WEB_LEGACY !== 'false';
 const swaggerVendorFiles = new Map([
-  ['swagger-ui-bundle-5.35.0.js', 'swagger-ui-bundle.js'],
-  ['swagger-ui-5.35.0.css', 'swagger-ui.css'],
+  ['swagger-ui-bundle-5.36.0.js', 'swagger-ui-bundle.js'],
+  ['swagger-ui-5.36.0.css', 'swagger-ui.css'],
   ['LICENSE', 'LICENSE'],
   ['swagger-ui-bundle.js.LICENSE.txt', 'swagger-ui-bundle.js.LICENSE.txt'],
 ]);
@@ -29,7 +32,7 @@ const apiDocsVendorPlugin = () => ({
   name: 'api-docs-standalone-vendor',
   async buildStart() {
     const metadata = JSON.parse(await fsPromises.readFile(resolve(__dirname, 'node_modules/swagger-ui-dist/package.json'), 'utf8'));
-    if (metadata.version !== '5.35.0') throw new Error('Review the API explorer before changing Swagger UI 5.35.0');
+    if (metadata.version !== '5.36.0') throw new Error('Review the API explorer before changing Swagger UI 5.36.0');
   },
   transformIndexHtml(html, context) {
     if (basename(context.filename) !== 'api-docs.html') return html;
@@ -138,42 +141,57 @@ const removeUseClientDirective = () => {
   };
 };
 
-const filterLocalesPlugin = () => ({
-  name: 'filter-locales',
-  async writeBundle() {
-    const localesDir = resolve(__dirname, 'dist/locales');
-    if (!(await pathExists(localesDir))) {
-      throw new Error(`Locale output directory not found: ${localesDir}`);
-    }
-
-    const manifestPath = resolve(localesDir, 'manifest.json');
-    const manifest = JSON.parse(await fsPromises.readFile(manifestPath, 'utf8'));
-    const availableCodes = new Set(
-      (manifest.locales || []).map((locale) => locale.code)
-    );
-    const unknownLocales = [...configuredLocales].filter(
-      (locale) => !availableCodes.has(locale)
-    );
-    if (unknownLocales.length > 0) {
-      throw new Error(`Unknown LIGHTNVR_WEB_LOCALES: ${unknownLocales.join(', ')}`);
-    }
-
-    manifest.locales = manifest.locales.filter(
-      (locale) => configuredLocales.has(locale.code)
-    );
-    await fsPromises.writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
-
-    const entries = await fsPromises.readdir(localesDir, { withFileTypes: true });
-    await Promise.all(entries.map(async (entry) => {
-      if (!entry.isFile() || entry.name === 'manifest.json') {
-        return;
-      }
-      const localeCode = entry.name.replace(/\.(json|png)(\.gz)?$/, '');
-      if (localeCode !== entry.name && !configuredLocales.has(localeCode)) {
-        await fsPromises.unlink(resolve(localesDir, entry.name));
-      }
-    }));
+let resolvedOutDir = resolve(__dirname, 'dist');
+const outputDirPlugin = () => ({
+  name: 'resolve-output-dir',
+  configResolved(config) {
+    resolvedOutDir = resolve(config.root || __dirname, config.build.outDir || 'dist');
+    resolveSourcemapCleanupGlob(`${resolvedOutDir.replace(/\\/g, '/')}/**/*.map`);
   },
+});
+
+const filterLocalesPlugin = () => ({
+    name: 'filter-locales',
+    async writeBundle() {
+      const localesDir = resolve(resolvedOutDir, 'locales');
+      if (!(await pathExists(localesDir))) {
+        throw new Error(`Locale output directory not found: ${localesDir}`);
+      }
+
+      const manifestPath = resolve(localesDir, 'manifest.json');
+      const manifest = JSON.parse(await fsPromises.readFile(manifestPath, 'utf8'));
+      const availableCodes = new Set(
+        (manifest.locales || []).map((locale) => locale.code)
+      );
+      const unknownLocales = [...configuredLocales].filter(
+        (locale) => !availableCodes.has(locale)
+      );
+      if (unknownLocales.length > 0) {
+        throw new Error(`Unknown LIGHTNVR_WEB_LOCALES: ${unknownLocales.join(', ')}`);
+      }
+
+      manifest.locales = manifest.locales.filter(
+        (locale) => configuredLocales.has(locale.code)
+      );
+      await fsPromises.writeFile(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`);
+
+      const entries = await fsPromises.readdir(localesDir, { withFileTypes: true });
+      await Promise.all(entries.map(async (entry) => {
+        if (!entry.isFile() || entry.name === 'manifest.json') {
+          return;
+        }
+        const localeCode = entry.name.replace(/\.(json|png)(\.gz)?$/, '');
+        if (localeCode !== entry.name && !configuredLocales.has(localeCode)) {
+          try {
+            await fsPromises.unlink(resolve(localesDir, entry.name));
+          } catch (error) {
+            if (error?.code !== 'ENOENT') {
+              throw error;
+            }
+          }
+        }
+      }));
+    },
 });
 
 export default defineConfig({
@@ -194,7 +212,7 @@ export default defineConfig({
     // Output directory for the build (equivalent to Snowpack's out)
     outDir: 'dist',
 
-    // Enable source maps only if BUILD_SOURCEMAPS env var is set to 'true'
+    // Enable hidden source maps when SENTRY_AUTH_TOKEN is set; otherwise enable source maps only if BUILD_SOURCEMAPS is 'true'
     sourcemap: process.env.SENTRY_AUTH_TOKEN ? 'hidden' : process.env.BUILD_SOURCEMAPS === 'true',
 
     // Ensure assets are correctly referenced
@@ -206,12 +224,12 @@ export default defineConfig({
     // Ensure CSS is properly extracted and included
     cssCodeSplit: true,
 
-    // Configure esbuild to handle "use client" directives
+    // Allow CommonJS conversion in modules that mix ESM and CommonJS syntax
     commonjsOptions: {
       transformMixedEsModules: true
     },
 
-    // Configure esbuild to ignore specific warnings
+    // Use esbuild for minification
     minify: 'esbuild',
     // Removed target: 'es2015' as it's handled by the legacy plugin
 
@@ -255,12 +273,13 @@ export default defineConfig({
 
   // Configure plugins
   plugins: [
+    outputDirPlugin(),
     apiDocsVendorPlugin(),
     ...(process.env.SENTRY_AUTH_TOKEN ? [sentryVitePlugin({
       org: 'opensensor-engineering', project: 'lightnvr-web',
       authToken: process.env.SENTRY_AUTH_TOKEN,
       release: { name: process.env.SENTRY_RELEASE },
-      sourcemaps: { filesToDeleteAfterUpload: ['dist/**/*.map'] },
+      sourcemaps: { filesToDeleteAfterUpload: sourcemapCleanupGlob },
     })] : []),
     // Preserve Preact Fast Refresh while Vite/Oxc handles JSX compilation.
     prefresh(),
@@ -274,53 +293,13 @@ export default defineConfig({
       targets: ['defaults', 'not IE 11'],
       modernPolyfills: true
     })] : []),
-    // Custom plugin to handle non-module scripts
-    {
-      name: 'handle-non-module-scripts',
-      transformIndexHtml(html) {
-        // Replace dist/* references with ./* for Vite to process them in a single pass.
-        // Alternations: src="dist/js/ | href="dist/css/ | src="dist/img/ | href="dist/img/ |
-        //               src="dist/fonts/ | href="dist/fonts/ | href="css/ (no dist/ prefix)
-        const pathMap = {
-          'src="dist/js/': 'src="./js/',
-          'href="dist/css/': 'href="./css/',
-          'src="dist/img/': 'src="./img/',
-          'href="dist/img/': 'href="./img/',
-          'src="dist/fonts/': 'src="./fonts/',
-          'href="dist/fonts/': 'href="./fonts/',
-          // Also handle direct CSS references without dist/ prefix
-          'href="css/': 'href="./css/',
-        };
-
-        const transformed = html.replace(
-          /src="dist\/js\/|href="dist\/css\/|src="dist\/img\/|href="dist\/img\/|src="dist\/fonts\/|href="dist\/fonts\/|href="css\//g,
-          (match) => pathMap[match] || match
-        );
-
-        return transformed;
-      }
-    },
-    {
-      name: 'handle-missing-app-js',
-      // List of HTML files that import a missing ./js/app.js and should be treated as external
-      resolveId(id, importer) {
-        if (
-          id === './js/app.js' &&
-          importer &&
-          MISSING_APP_JS_IMPORTERS.includes(basename(importer))
-        ) {
-          // Mark this import as external so Vite/Rollup does not try to resolve it during build
-          return { id, external: true };
-        }
-      }
-    },
     // Custom plugin to copy CSS files
     {
       name: 'copy-css-files',
       async writeBundle() {
         try {
           // Create dist/css directory if it doesn't exist
-          const distCssDir = resolve(__dirname, 'dist/css');
+          const distCssDir = resolve(resolvedOutDir, 'css');
           await fsPromises.mkdir(distCssDir, { recursive: true });
 
           // Ensure source css directory exists before reading
@@ -332,6 +311,8 @@ export default defineConfig({
             );
             return;
           }
+
+          const copyFailures = [];
 
           // Recursively copy all *.css files under web/css/ to dist/css/,
           // preserving subdirectory structure. Needed so native @import paths
@@ -352,17 +333,29 @@ export default defineConfig({
               }
               try {
                 await fsPromises.copyFile(srcPath, destPath);
-                const rel = destPath.slice(resolve(__dirname, 'dist').length + 1);
+                const rel = destPath.slice(resolvedOutDir.length + 1);
                 console.log(`Copied ${entry.name} to ${rel}`);
               } catch (copyError) {
                 console.error(`Error copying CSS file ${srcPath} to ${destPath}:`, copyError);
+                copyFailures.push({ srcPath, destPath });
               }
             }
           }
 
           await copyCssTree(srcCssDir, distCssDir);
+
+          if (copyFailures.length > 0) {
+            const failedFiles = copyFailures
+              .slice(0, 5)
+              .map(({ srcPath, destPath }) => `"${srcPath}" -> "${destPath}"`)
+              .join(', ');
+            throw new Error(
+              `Failed to copy ${copyFailures.length} CSS file(s). Build output is incomplete. Examples: ${failedFiles}`
+            );
+          }
         } catch (error) {
           console.error('Error copying CSS files:', error);
+          throw error;
         }
       }
     },
@@ -372,7 +365,8 @@ export default defineConfig({
       async writeBundle() {
         try {
           // Create dist/img directory if it doesn't exist
-          await fsPromises.mkdir(resolve(__dirname, 'dist/img'), { recursive: true });
+          const distImgDir = resolve(resolvedOutDir, 'img');
+          await fsPromises.mkdir(distImgDir, { recursive: true });
 
           // Check if img directory exists using shared helper
           const imgDirExists = await pathExists(resolve(__dirname, 'img'));
@@ -383,6 +377,7 @@ export default defineConfig({
 
           // Read all entries from img (files and possibly subdirectories)
           const imgEntries = await fsPromises.readdir(resolve(__dirname, 'img'), { withFileTypes: true });
+          const copyFailures = [];
 
           // Copy each image file to dist/img, skipping subdirectories and non-file entries
           for (const entry of imgEntries) {
@@ -393,17 +388,20 @@ export default defineConfig({
             try {
               await fsPromises.copyFile(
                   resolve(__dirname, 'img', file),
-                  resolve(__dirname, 'dist/img', file)
+                  resolve(distImgDir, file)
               );
-              console.log(`Copied ${file} to dist/img/`);
+              console.log(`Copied ${file} to ${distImgDir}/`);
             } catch (err) {
-              console.error(`Failed to copy ${file} to dist/img/:`, err);
-              // Continue copying other files instead of failing the entire build step
-              // (execution naturally proceeds to the next iteration)
+              console.error(`Failed to copy ${file} to ${distImgDir}/:`, err);
+              copyFailures.push(file);
             }
+          }
+          if (copyFailures.length > 0) {
+            throw new Error(`Failed to copy ${copyFailures.length} image file(s): ${copyFailures.slice(0, 5).join(', ')}`);
           }
         } catch (error) {
           console.error('Error copying img files:', error);
+          throw error;
         }
       }
     },
@@ -424,9 +422,9 @@ export default defineConfig({
   // Configure CSS
   css: {
     // PostCSS configuration is loaded from postcss.config.js
-    postcss: true,
-    // Ensure CSS files are properly processed - only enable in dev or if BUILD_SOURCEMAPS is set
-    devSourcemap: process.env.BUILD_SOURCEMAPS === 'true',
+  },
+  dev: {
+    sourcemap: { css: process.env.BUILD_SOURCEMAPS === 'true' },
   },
 
   // Preserve the directory structure
@@ -442,10 +440,10 @@ export default defineConfig({
       '@fonts': resolve(__dirname, 'fonts'),
 
       // Add React to Preact aliases
-      'react': '@preact/compat',
-      'react-dom': '@preact/compat',
-      'react-dom/test-utils': '@preact/compat/test-utils',
-      'react/jsx-runtime': '@preact/compat/jsx-runtime'
+      'react-dom/test-utils': 'preact/test-utils',
+      'react/jsx-runtime': 'preact/jsx-runtime',
+      'react-dom': 'preact/compat',
+      'react': 'preact/compat'
     },
   },
 });
